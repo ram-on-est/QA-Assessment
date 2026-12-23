@@ -5,6 +5,8 @@ import { isSupabaseConfigured, signInAdminWithSupabase } from '../lib/supabase';
 export interface AdminAuthState {
   email: string;
   accessToken?: string;
+  refreshToken?: string;
+  expiresAt?: number;
   mode: 'supabase' | 'local';
 }
 
@@ -52,6 +54,8 @@ export function AdminLogin({ onAuthenticated, onBack }: AdminLoginProps) {
       onAuthenticated({
         email: result.email,
         accessToken: result.accessToken,
+        refreshToken: result.refreshToken,
+        expiresAt: result.expiresAt,
         mode: 'supabase',
       });
       return;

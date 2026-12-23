@@ -1,4 +1,9 @@
-import type { BugRecord, SubmissionResult, TesterActivityLog } from '../types';
+import type {
+  BugRecord,
+  SubmissionResult,
+  TesterActivityLog,
+  TesterSessionRecord,
+} from '../types';
 
 function normalizeSupabaseUrl(raw: string): string {
   const trimmed = raw.trim().replace(/^["']|["']$/g, '');
@@ -70,10 +75,17 @@ export function subscribeLocalRealtime(onUpdate: () => void): () => void {
   }
 }
 
+export interface SupabaseAuthSession {
+  accessToken: string;
+  refreshToken?: string;
+  expiresAt?: number;
+  email: string;
+}
+
 export async function signInAdminWithSupabase(
   email: string,
   password: string,
-): Promise<{ accessToken: string; email: string } | { error: string }> {
+): Promise<SupabaseAuthSession | { error: string }> {
   if (!isSupabaseConfigured()) {
     return { error: 'Supabase environment variables are not configured.' };
   }
@@ -93,6 +105,8 @@ export async function signInAdminWithSupabase(
 
     const data = (await res.json().catch(() => ({}))) as {
       access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
       user?: { email?: string };
       error_description?: string;
       msg?: string;
@@ -116,10 +130,59 @@ export async function signInAdminWithSupabase(
 
     return {
       accessToken: data.access_token,
+      refreshToken: data.refresh_token,
+      expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : undefined,
       email: data.user?.email || email.trim(),
     };
   } catch {
     return { error: 'Unable to reach Supabase Auth endpoint.' };
+  }
+}
+
+export async function refreshSupabaseSession(
+  refreshToken: string,
+): Promise<SupabaseAuthSession | null> {
+  if (!isSupabaseConfigured() || !refreshToken) return null;
+  try {
+    const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({ refresh_token: refreshToken }),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json().catch(() => ({}))) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      user?: { email?: string };
+    };
+    if (!data.access_token) return null;
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || refreshToken,
+      expiresAt: data.expires_in ? Date.now() + data.expires_in * 1000 : undefined,
+      email: data.user?.email || '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function signOutAdminFromSupabase(accessToken?: string): Promise<void> {
+  if (!isSupabaseConfigured() || !accessToken) return;
+  try {
+    await fetch(`${SUPABASE_URL}/auth/v1/logout`, {
+      method: 'POST',
+      headers: {
+        apikey: SUPABASE_ANON_KEY,
+        Authorization: `Bearer ${accessToken}`,
+      },
+    });
+  } catch {
+    // Non-blocking logout
   }
 }
 
@@ -478,4 +541,140 @@ export function subscribeToSupabaseRealtime(
     }
     socket = null;
   };
+}
+
+export async function syncLocalSessionsToSupabase(
+  accessToken: string,
+  sessions: TesterSessionRecord[],
+  logs: TesterActivityLog[],
+): Promise<{ synced: number } | { error: string }> {
+  if (!isSupabaseConfigured() || !accessToken) {
+    return { error: 'Supabase session is not active.' };
+  }
+  const headers: Record<string, string> = {
+    apikey: SUPABASE_ANON_KEY,
+    Authorization: `Bearer ${accessToken}`,
+    'Content-Type': 'application/json',
+    Prefer: 'return=minimal',
+  };
+
+  try {
+    let synced = 0;
+    for (const s of sessions) {
+      const sesRes = await fetch(`${SUPABASE_URL}/rest/v1/qa_sessions`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          id: s.id,
+          full_name: s.fullName,
+          email: s.email,
+          track: s.track,
+          batch_code: 'QA',
+          started_at: s.startedAt,
+          submitted_at: s.submittedAt || null,
+          status: s.status,
+        }),
+      });
+      if (!sesRes.ok && sesRes.status !== 409) {
+        const body = await sesRes.text().catch(() => '');
+        return {
+          error: `Session sync failed (HTTP ${sesRes.status}): ${body || 'Check RLS policies.'}`,
+        };
+      }
+
+      if (s.bugs.length > 0) {
+        const bugRes = await fetch(`${SUPABASE_URL}/rest/v1/qa_bugs`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(
+            s.bugs.map((bug) => ({
+              id: bug.id,
+              session_id: s.id,
+              rule_id: bug.ruleId || null,
+              difficulty: bug.difficulty || null,
+              title: bug.title,
+              severity: bug.severity,
+              status: bug.status,
+              category: bug.category,
+              route: bug.route,
+              selector: bug.selector,
+              source: bug.source,
+              expected: bug.expected,
+              actual: bug.actual,
+              steps_to_reproduce: bug.stepsToReproduce,
+              evidence: bug.evidence,
+              notes: bug.notes,
+              created_at: bug.createdAt,
+              updated_at: bug.updatedAt,
+            })),
+          ),
+        });
+        if (!bugRes.ok && bugRes.status !== 409) {
+          const body = await bugRes.text().catch(() => '');
+          return { error: `Bug sync failed (HTTP ${bugRes.status}): ${body}` };
+        }
+      }
+
+      if (s.submission) {
+        const sub = s.submission;
+        const tierPts = (tier: string) =>
+          sub.byTier.find((t) => t.difficulty === tier)?.points || 0;
+        const subRes = await fetch(`${SUPABASE_URL}/rest/v1/qa_submissions`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            id: sub.id,
+            session_id: s.id,
+            candidate_name: sub.candidateName,
+            candidate_email: s.email,
+            total_points: sub.totalPoints,
+            max_points: sub.maxPoints,
+            percentage: sub.percentage,
+            exact_count: sub.exactCount,
+            partial_count: sub.partialCount,
+            unmatched_count: sub.unmatchedCount,
+            missed_count: sub.missedCount,
+            easy_points: tierPts('Easy'),
+            medium_points: tierPts('Medium'),
+            hard_points: tierPts('Hard'),
+            super_hard_points: tierPts('Super Hard'),
+            auto_submitted: Boolean(sub.autoSubmitted),
+            note: s.note || '',
+            items: sub.items,
+            submitted_at: sub.submittedAt,
+          }),
+        });
+        if (!subRes.ok && subRes.status !== 409) {
+          const body = await subRes.text().catch(() => '');
+          return { error: `Submission sync failed (HTTP ${subRes.status}): ${body}` };
+        }
+      }
+      synced += 1;
+    }
+
+    const sessionIds = new Set(sessions.map((s) => s.id));
+    const relatedLogs = logs.filter((l) => sessionIds.has(l.sessionId));
+    if (relatedLogs.length > 0) {
+      await fetch(`${SUPABASE_URL}/rest/v1/qa_activity_logs`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(
+          relatedLogs.map((log) => ({
+            id: log.id,
+            session_id: log.sessionId,
+            actor_name: log.actorName,
+            actor_email: log.actorEmail,
+            action: log.action,
+            route: log.route,
+            details: log.details,
+            created_at: log.timestamp,
+          })),
+        ),
+      });
+    }
+
+    return { synced };
+  } catch {
+    return { error: 'Unable to reach Supabase while syncing local sessions.' };
+  }
 }

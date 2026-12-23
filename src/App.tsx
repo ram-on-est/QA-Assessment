@@ -13,6 +13,8 @@ import { TopBar } from './components/TopBar';
 import { createInitialSeedBugs, generateBugId } from './engine/defectMatrix';
 import { gradeAssessmentSubmission } from './engine/gradingEngine';
 import {
+  refreshSupabaseSession,
+  signOutAdminFromSupabase,
   syncActivityLogToSupabase,
   syncBugToSupabase,
   syncSessionToSupabase,
@@ -41,7 +43,34 @@ const STORAGE_KEYS = {
   testerSessions: 'buglab_tester_sessions_v3',
   activityLogs: 'buglab_activity_logs_v3',
   currentSessionId: 'buglab_current_session_id_v3',
+  navState: 'buglab_nav_state_v3',
 };
+
+const ADMIN_SESSION_KEY = 'buglab_admin_auth_v1';
+
+interface SavedNavState {
+  activeTab: ViewTab;
+  sandboxLoggedIn: boolean;
+  sandboxRoute: SandboxRoute;
+  selectedProductId: string | null;
+}
+
+function readAdminSession(): AdminAuthState | null {
+  try {
+    const raw = sessionStorage.getItem(ADMIN_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as AdminAuthState;
+    if (!parsed || !parsed.email) return null;
+    if (parsed.mode === 'local' && !import.meta.env.DEV) {
+      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      return null;
+    }
+    if (parsed.mode === 'supabase' && !parsed.accessToken) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
 
 function isAdminLocation(): boolean {
   if (typeof window === 'undefined') return false;
@@ -79,11 +108,18 @@ export default function App() {
   const [session, setSession] = useState<CandidateSession | null>(() =>
     readJson<CandidateSession | null>(STORAGE_KEYS.session, null),
   );
-  const [activeTab, setActiveTab] = useState<ViewTab>('sandbox');
+  const savedNav = readJson<SavedNavState | null>(STORAGE_KEYS.navState, null);
+  const [activeTab, setActiveTab] = useState<ViewTab>(savedNav?.activeTab || 'sandbox');
 
-  const [sandboxLoggedIn, setSandboxLoggedIn] = useState(false);
-  const [sandboxRoute, setSandboxRoute] = useState<SandboxRoute>('login');
-  const [selectedProductId, setSelectedProductId] = useState<string | null>(null);
+  const [sandboxLoggedIn, setSandboxLoggedIn] = useState<boolean>(
+    Boolean(savedNav?.sandboxLoggedIn),
+  );
+  const [sandboxRoute, setSandboxRoute] = useState<SandboxRoute>(
+    savedNav?.sandboxLoggedIn ? savedNav.sandboxRoute : 'login',
+  );
+  const [selectedProductId, setSelectedProductId] = useState<string | null>(
+    savedNav?.selectedProductId ?? null,
+  );
   const [cart, setCart] = useState<CartItem[]>(() =>
     readJson<CartItem[]>(STORAGE_KEYS.cart, []),
   );
@@ -101,9 +137,12 @@ export default function App() {
   );
   const [submissionCount, setSubmissionCount] = useState<number>(1);
 
-  // Admin portal state (admin auth token stays strictly in React memory)
+  // Admin portal state (persisted in sessionStorage so hard refresh stays signed in,
+  // cleared automatically when the tab closes or on explicit Logout)
   const [isAdminRoute, setIsAdminRoute] = useState<boolean>(() => isAdminLocation());
-  const [adminAuth, setAdminAuth] = useState<AdminAuthState | null>(null);
+  const [adminAuth, setAdminAuth] = useState<AdminAuthState | null>(() =>
+    readAdminSession(),
+  );
 
   // Persistent multi-tester logs & session records for Admin Dashboard
   const [testerSessions, setTesterSessions] = useState<TesterSessionRecord[]>(() =>
@@ -262,6 +301,59 @@ export default function App() {
 
   useEffect(() => {
     try {
+      const payload: SavedNavState = {
+        activeTab,
+        sandboxLoggedIn,
+        sandboxRoute,
+        selectedProductId,
+      };
+      localStorage.setItem(STORAGE_KEYS.navState, JSON.stringify(payload));
+    } catch {
+      // ignore
+    }
+  }, [activeTab, sandboxLoggedIn, sandboxRoute, selectedProductId]);
+
+  useEffect(() => {
+    try {
+      if (adminAuth) {
+        sessionStorage.setItem(ADMIN_SESSION_KEY, JSON.stringify(adminAuth));
+      } else {
+        sessionStorage.removeItem(ADMIN_SESSION_KEY);
+      }
+    } catch {
+      // ignore
+    }
+  }, [adminAuth]);
+
+  // Refresh Supabase admin token silently before expiry so sessions survive long refreshes
+  useEffect(() => {
+    if (!adminAuth || adminAuth.mode !== 'supabase' || !adminAuth.refreshToken) return;
+    const msUntilRefresh = adminAuth.expiresAt
+      ? Math.max(1000, adminAuth.expiresAt - Date.now() - 60_000)
+      : 45 * 60_000;
+
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const refreshed = await refreshSupabaseSession(adminAuth.refreshToken!);
+        if (!refreshed) {
+          setAdminAuth(null);
+          return;
+        }
+        setAdminAuth({
+          email: refreshed.email || adminAuth.email,
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken,
+          expiresAt: refreshed.expiresAt,
+          mode: 'supabase',
+        });
+      })();
+    }, msUntilRefresh);
+
+    return () => window.clearTimeout(timer);
+  }, [adminAuth]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem(STORAGE_KEYS.bugs, JSON.stringify(bugs));
     } catch {
       // ignore
@@ -394,6 +486,15 @@ export default function App() {
           showToast('Deleted tester session.');
         }}
         onLogout={() => {
+          const token = adminAuth.accessToken;
+          if (adminAuth.mode === 'supabase' && token) {
+            void signOutAdminFromSupabase(token);
+          }
+          try {
+            sessionStorage.removeItem(ADMIN_SESSION_KEY);
+          } catch {
+            // ignore
+          }
           setAdminAuth(null);
           exitAdminPortal();
         }}

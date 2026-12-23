@@ -18,6 +18,7 @@ import {
   isSupabaseConfigured,
   subscribeLocalRealtime,
   subscribeToSupabaseRealtime,
+  syncLocalSessionsToSupabase,
   type RealtimeStatus,
 } from '../lib/supabase';
 import type {
@@ -366,8 +367,50 @@ export function AdminDashboard({
     };
   }, [usingSupabase, adminAuth.accessToken, loadRemote]);
 
-  const sessions = usingSupabase && remoteSessions ? remoteSessions : localSessions;
-  const activityLogs = usingSupabase && remoteLogs ? remoteLogs : localLogs;
+  const sessions = useMemo(() => {
+    if (!usingSupabase || !remoteSessions) return localSessions;
+    const byId = new Map<string, TesterSessionRecord>();
+    for (const r of remoteSessions) {
+      byId.set(r.id, r);
+    }
+    for (const l of localSessions) {
+      if (!byId.has(l.id)) {
+        byId.set(l.id, l);
+      } else {
+        // Keep richer local submission/bugs if remote row was inserted earlier without them
+        const existing = byId.get(l.id)!;
+        if (!existing.submission && l.submission) {
+          byId.set(l.id, {
+            ...existing,
+            bugs: existing.bugs.length >= l.bugs.length ? existing.bugs : l.bugs,
+            submission: l.submission,
+            submittedAt: l.submittedAt || existing.submittedAt,
+            status: l.status,
+          });
+        }
+      }
+    }
+    return Array.from(byId.values());
+  }, [usingSupabase, remoteSessions, localSessions]);
+
+  const activityLogs = useMemo(() => {
+    if (!usingSupabase || !remoteLogs) return localLogs;
+    const byId = new Map<string, TesterActivityLog>();
+    for (const r of remoteLogs) byId.set(r.id, r);
+    for (const l of localLogs) {
+      if (!byId.has(l.id)) byId.set(l.id, l);
+    }
+    return Array.from(byId.values());
+  }, [usingSupabase, remoteLogs, localLogs]);
+
+  const unsyncedLocalSessions = useMemo(() => {
+    if (!usingSupabase || !remoteSessions) return [];
+    const remoteIds = new Set(remoteSessions.map((r) => r.id));
+    return localSessions.filter((l) => !remoteIds.has(l.id));
+  }, [usingSupabase, remoteSessions, localSessions]);
+
+  const [syncingLocal, setSyncingLocal] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
 
   const filteredSessions = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -631,6 +674,61 @@ export function AdminDashboard({
               className="text-red-500 hover:text-red-800 cursor-pointer"
             >
               <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {syncNotice && (
+          <div
+            role="status"
+            className="mb-6 px-4 py-3 rounded-xl bg-emerald-50 border border-emerald-200 text-[13px] text-emerald-800 flex items-center justify-between gap-3"
+          >
+            <span>{syncNotice}</span>
+            <button
+              type="button"
+              onClick={() => setSyncNotice(null)}
+              className="text-emerald-600 hover:text-emerald-900 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {unsyncedLocalSessions.length > 0 && (
+          <div className="mb-6 px-4 py-3 rounded-xl bg-slate-50 border border-slate-200 text-[13px] text-slate-700 flex flex-wrap items-center justify-between gap-3">
+            <span>
+              <strong>{unsyncedLocalSessions.length}</strong> session
+              {unsyncedLocalSessions.length === 1 ? '' : 's'} saved in this browser{' '}
+              {unsyncedLocalSessions.length === 1 ? 'is' : 'are'} not in Supabase yet.
+            </span>
+            <button
+              type="button"
+              disabled={syncingLocal}
+              onClick={() => {
+                if (!adminAuth.accessToken) return;
+                setSyncingLocal(true);
+                setActionError(null);
+                setSyncNotice(null);
+                void (async () => {
+                  const res = await syncLocalSessionsToSupabase(
+                    adminAuth.accessToken!,
+                    unsyncedLocalSessions,
+                    localLogs,
+                  );
+                  setSyncingLocal(false);
+                  if ('error' in res) {
+                    setActionError(res.error);
+                    return;
+                  }
+                  setSyncNotice(
+                    `Synced ${res.synced} session${res.synced === 1 ? '' : 's'} to Supabase.`,
+                  );
+                  await loadRemote(true);
+                })();
+              }}
+              className="px-3.5 py-1.5 text-[12.5px] font-medium text-white bg-[#0F766E] hover:bg-[#0D625C] disabled:opacity-60 rounded-lg cursor-pointer"
+            >
+              {syncingLocal ? 'Syncing...' : 'Sync to Supabase'}
             </button>
           </div>
         )}
