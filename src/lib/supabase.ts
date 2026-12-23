@@ -1,6 +1,10 @@
 import type { BugRecord, SubmissionResult, TesterActivityLog } from '../types';
 
-const SUPABASE_URL = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
+const SUPABASE_URL =
+  ((import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '').replace(
+    /\/+$/,
+    '',
+  );
 const SUPABASE_ANON_KEY =
   (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
 
@@ -9,12 +13,17 @@ export function isSupabaseConfigured(): boolean {
 }
 
 function getHeaders(accessToken?: string): Record<string, string> {
-  return {
+  const headers: Record<string, string> = {
     apikey: SUPABASE_ANON_KEY,
-    Authorization: `Bearer ${accessToken || SUPABASE_ANON_KEY}`,
     'Content-Type': 'application/json',
     Prefer: 'resolution=merge-duplicates,return=minimal',
   };
+  if (accessToken) {
+    headers.Authorization = `Bearer ${accessToken}`;
+  } else if (SUPABASE_ANON_KEY && !SUPABASE_ANON_KEY.startsWith('sb_')) {
+    headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+  }
+  return headers;
 }
 
 export async function signInAdminWithSupabase(
@@ -24,6 +33,9 @@ export async function signInAdminWithSupabase(
   if (!isSupabaseConfigured()) {
     return { error: 'Supabase environment variables are not configured.' };
   }
+  if (!/^https?:\/\//i.test(SUPABASE_URL)) {
+    return { error: 'VITE_SUPABASE_URL must start with https:// (no quotes or extra spaces).' };
+  }
 
   try {
     const res = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
@@ -32,25 +44,35 @@ export async function signInAdminWithSupabase(
         apikey: SUPABASE_ANON_KEY,
         'Content-Type': 'application/json',
       },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email: email.trim(), password }),
     });
 
-    const data = (await res.json()) as {
+    const data = (await res.json().catch(() => ({}))) as {
       access_token?: string;
       user?: { email?: string };
       error_description?: string;
       msg?: string;
+      message?: string;
+      error?: string;
+      error_code?: string;
     };
 
     if (!res.ok || !data.access_token) {
+      const detail =
+        data.error_description ||
+        data.msg ||
+        data.message ||
+        data.error ||
+        `Authentication failed (HTTP ${res.status}).`;
+      const code = data.error_code ? ` (${data.error_code})` : '';
       return {
-        error: data.error_description || data.msg || 'Invalid Supabase credentials.',
+        error: `${detail}${code}`,
       };
     }
 
     return {
       accessToken: data.access_token,
-      email: data.user?.email || email,
+      email: data.user?.email || email.trim(),
     };
   } catch {
     return { error: 'Unable to reach Supabase Auth endpoint.' };
