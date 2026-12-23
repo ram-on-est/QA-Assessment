@@ -378,6 +378,10 @@ export default function App() {
           setTesterSessions([]);
           showToast('Cleared local tester session records.');
         }}
+        onDeleteLocalSession={(sessionId) => {
+          setTesterSessions((prev) => prev.filter((rec) => rec.id !== sessionId));
+          showToast('Deleted tester session.');
+        }}
         onLogout={() => {
           setAdminAuth(null);
           exitAdminPortal();

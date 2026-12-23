@@ -153,6 +153,11 @@ create policy "sessions_admin_update"
   on public.qa_sessions for update
   using (public.is_qa_admin());
 
+drop policy if exists "sessions_admin_delete" on public.qa_sessions;
+create policy "sessions_admin_delete"
+  on public.qa_sessions for delete
+  using (public.is_qa_admin());
+
 -- Bugs: candidates may log bugs into a valid session; admins read/manage all
 drop policy if exists "bugs_insert_public" on public.qa_bugs;
 create policy "bugs_insert_public"

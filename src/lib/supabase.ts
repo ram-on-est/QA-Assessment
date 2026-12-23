@@ -276,3 +276,39 @@ export async function fetchAdminDataFromSupabase(
     return { error: 'Unable to reach Supabase REST endpoint.' };
   }
 }
+
+export async function deleteSessionFromSupabase(
+  accessToken: string,
+  sessionId: string,
+): Promise<{ ok: true } | { error: string }> {
+  if (!isSupabaseConfigured() || !accessToken) {
+    return { error: 'Supabase session is not active.' };
+  }
+  if (!/^https?:\/\//i.test(SUPABASE_URL)) {
+    return { error: 'Invalid VITE_SUPABASE_URL format.' };
+  }
+  try {
+    const res = await fetch(
+      `${SUPABASE_URL}/rest/v1/qa_sessions?id=eq.${encodeURIComponent(sessionId)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${accessToken}`,
+        },
+      },
+    );
+    if (!res.ok) {
+      if (res.status === 401 || res.status === 403) {
+        return {
+          error:
+            'Delete blocked by Supabase RLS. Run the sessions_admin_delete policy in SQL Editor.',
+        };
+      }
+      return { error: `Failed to delete session (HTTP ${res.status}).` };
+    }
+    return { ok: true };
+  } catch {
+    return { error: 'Unable to reach Supabase REST endpoint.' };
+  }
+}

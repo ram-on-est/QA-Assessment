@@ -100,6 +100,7 @@ create policy "admins_read_allowlist" on public.qa_admins for select using (publ
 create policy "sessions_insert_public" on public.qa_sessions for insert with check (batch_code = 'QA');
 create policy "sessions_admin_read" on public.qa_sessions for select using (public.is_qa_admin());
 create policy "sessions_admin_update" on public.qa_sessions for update using (public.is_qa_admin());
+create policy "sessions_admin_delete" on public.qa_sessions for delete using (public.is_qa_admin());
 create policy "bugs_insert_public" on public.qa_bugs for insert with check (exists (select 1 from public.qa_sessions s where s.id = session_id));
 create policy "bugs_admin_read" on public.qa_bugs for select using (public.is_qa_admin());
 create policy "bugs_admin_update" on public.qa_bugs for update using (public.is_qa_admin());

@@ -12,7 +12,11 @@ import {
 } from 'lucide-react';
 import { SUPABASE_ENV_SNIPPET, SUPABASE_SCHEMA_SQL } from '../data/supabaseSql';
 import { downloadTextFile } from '../engine/reportGenerator';
-import { fetchAdminDataFromSupabase, isSupabaseConfigured } from '../lib/supabase';
+import {
+  deleteSessionFromSupabase,
+  fetchAdminDataFromSupabase,
+  isSupabaseConfigured,
+} from '../lib/supabase';
 import type {
   BugDifficulty,
   BugRecord,
@@ -30,6 +34,7 @@ interface AdminDashboardProps {
   localLogs: TesterActivityLog[];
   onClearLocalLogs: () => void;
   onClearLocalSessions: () => void;
+  onDeleteLocalSession?: (sessionId: string) => void;
   onLogout: () => void;
   onBackToApp: () => void;
 }
@@ -55,11 +60,6 @@ function escapeCsvCell(value: unknown): string {
   return s;
 }
 
-function tierPoints(record: TesterSessionRecord, tier: BugDifficulty): number {
-  const found = record.submission?.byTier.find((t) => t.difficulty === tier);
-  return found ? found.points : 0;
-}
-
 function statusLabel(status: TesterSessionRecord['status']): string {
   if (status === 'auto_submitted') return 'Auto-Submitted';
   if (status === 'submitted') return 'Submitted';
@@ -70,6 +70,66 @@ function statusClass(status: TesterSessionRecord['status']): string {
   if (status === 'auto_submitted') return 'text-amber-700 font-semibold';
   if (status === 'submitted') return 'text-teal-700 font-semibold';
   return 'text-blue-700 font-medium';
+}
+
+const ASSESSMENT_MINUTES = 55;
+
+function getTimingBadge(record: TesterSessionRecord): {
+  label: string;
+  className: string;
+} {
+  if (!record.submittedAt) {
+    return {
+      label: 'In Progress',
+      className: 'bg-slate-100 text-slate-600',
+    };
+  }
+  const startMs = new Date(record.startedAt).getTime();
+  const endMs = new Date(record.submittedAt).getTime();
+  const elapsedMinutes = Math.round((endMs - startMs) / 60000);
+  if (record.status === 'auto_submitted') {
+    return {
+      label: 'Auto 00:00',
+      className: 'bg-amber-50 text-amber-800',
+    };
+  }
+  if (elapsedMinutes > ASSESSMENT_MINUTES) {
+    return {
+      label: `Late +${elapsedMinutes - ASSESSMENT_MINUTES}m`,
+      className: 'bg-red-50 text-red-700',
+    };
+  }
+  return {
+    label: 'On Time',
+    className: 'bg-emerald-50 text-emerald-700',
+  };
+}
+
+function getDecisionBadge(
+  record: TesterSessionRecord,
+  finalScore: number,
+): { label: string; className: string } {
+  if (!record.submission) {
+    return { label: 'Pending', className: 'bg-slate-100 text-slate-600' };
+  }
+  if (finalScore >= 15) {
+    return { label: 'Hire', className: 'bg-emerald-50 text-emerald-700' };
+  }
+  if (finalScore >= 10) {
+    return { label: 'Consider', className: 'bg-amber-50 text-amber-800' };
+  }
+  return { label: 'No Hire', className: 'bg-red-50 text-red-700' };
+}
+
+const MANUAL_SCORES_STORAGE_KEY = 'buglab_admin_manual_scores_v1';
+
+function readManualScores(): Record<string, number> {
+  try {
+    const raw = localStorage.getItem(MANUAL_SCORES_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, number>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function mapSupabaseRows(payload: {
@@ -204,6 +264,7 @@ export function AdminDashboard({
   localLogs,
   onClearLocalLogs,
   onClearLocalSessions,
+  onDeleteLocalSession,
   onLogout,
   onBackToApp,
 }: AdminDashboardProps) {
@@ -217,9 +278,33 @@ export function AdminDashboard({
   const [remoteLogs, setRemoteLogs] = useState<TesterActivityLog[] | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
   const [remoteError, setRemoteError] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [manualScores, setManualScores] = useState<Record<string, number>>(() =>
+    readManualScores(),
+  );
 
   const [copiedSql, setCopiedSql] = useState(false);
   const [copiedEnv, setCopiedEnv] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(MANUAL_SCORES_STORAGE_KEY, JSON.stringify(manualScores));
+    } catch {
+      // ignore
+    }
+  }, [manualScores]);
+
+  useEffect(() => {
+    if (!confirmDeleteId) return;
+    const t = window.setTimeout(() => setConfirmDeleteId(null), 4000);
+    return () => window.clearTimeout(t);
+  }, [confirmDeleteId]);
+
+  const getManualScore = (sessionId: string): number => manualScores[sessionId] ?? 0;
+  const getFinalScore = (record: TesterSessionRecord): number =>
+    (record.submission?.totalPoints ?? 0) + getManualScore(record.id);
 
   const usingSupabase = adminAuth.mode === 'supabase' && Boolean(adminAuth.accessToken);
 
@@ -300,6 +385,39 @@ export function AdminDashboard({
     };
   }, [sessions]);
 
+  const handleDeleteSession = async (sessionId: string) => {
+    if (confirmDeleteId !== sessionId) {
+      setConfirmDeleteId(sessionId);
+      setActionError(null);
+      return;
+    }
+
+    setConfirmDeleteId(null);
+    setActionError(null);
+
+    if (usingSupabase && adminAuth.accessToken) {
+      setDeletingId(sessionId);
+      const res = await deleteSessionFromSupabase(adminAuth.accessToken, sessionId);
+      setDeletingId(null);
+      if ('error' in res) {
+        setActionError(res.error);
+        return;
+      }
+      setRemoteSessions((prev) => (prev ? prev.filter((s) => s.id !== sessionId) : prev));
+    }
+
+    onDeleteLocalSession?.(sessionId);
+    setManualScores((prev) => {
+      if (!(sessionId in prev)) return prev;
+      const next = { ...prev };
+      delete next[sessionId];
+      return next;
+    });
+    if (selectedSession?.id === sessionId) {
+      setSelectedSession(null);
+    }
+  };
+
   const handleExportCsv = () => {
     const header = [
       'Session ID',
@@ -308,33 +426,34 @@ export function AdminDashboard({
       'Track',
       'Started At',
       'Submitted At',
-      'Status',
+      'Timing',
       'Bugs Logged',
-      'Easy (/5)',
-      'Medium (/5)',
-      'Hard (/5)',
-      'Super Hard (/5)',
-      'Final Score (/20)',
-      'Exact',
-      'Partial',
+      'Exact (/20)',
+      'Auto Score (/20)',
+      'Manual Score',
+      'Final Score',
+      'Decision',
     ];
-    const rows = filteredSessions.map((s) => [
-      s.id,
-      s.fullName,
-      s.email,
-      s.track,
-      s.startedAt,
-      s.submittedAt || '',
-      statusLabel(s.status),
-      s.bugs.length,
-      tierPoints(s, 'Easy').toFixed(1),
-      tierPoints(s, 'Medium').toFixed(1),
-      tierPoints(s, 'Hard').toFixed(1),
-      tierPoints(s, 'Super Hard').toFixed(1),
-      s.submission ? s.submission.totalPoints.toFixed(1) : '',
-      s.submission ? s.submission.exactCount : '',
-      s.submission ? s.submission.partialCount : '',
-    ]);
+    const rows = filteredSessions.map((s) => {
+      const auto = s.submission ? s.submission.totalPoints : 0;
+      const manual = getManualScore(s.id);
+      const finalScore = auto + manual;
+      return [
+        s.id,
+        s.fullName,
+        s.email,
+        s.track,
+        s.startedAt,
+        s.submittedAt || '',
+        getTimingBadge(s).label,
+        s.bugs.length,
+        s.submission ? `${s.submission.exactCount}/20` : '0/20',
+        s.submission ? auto.toFixed(1) : '—',
+        manual,
+        s.submission || manual !== 0 ? finalScore.toFixed(1) : '—',
+        getDecisionBadge(s, finalScore).label,
+      ];
+    });
     const csv = [header, ...rows].map((r) => r.map(escapeCsvCell).join(',')).join('\n');
     downloadTextFile('buglab-tester-scores.csv', csv, 'text/csv;charset=utf-8');
   };
@@ -457,6 +576,22 @@ export function AdminDashboard({
           </div>
         )}
 
+        {actionError && (
+          <div
+            role="alert"
+            className="mb-6 px-4 py-3 rounded-xl bg-red-50 border border-red-200 text-[13px] text-red-700 flex items-center justify-between gap-3"
+          >
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-red-500 hover:text-red-800 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
         {activeTab === 'sessions' && (
           <>
             <div className="flex flex-col md:flex-row md:items-end justify-between gap-4 mb-6">
@@ -573,50 +708,99 @@ export function AdminDashboard({
                   <table className="w-full text-left border-collapse">
                     <thead>
                       <tr className="border-b border-slate-200 bg-slate-50/70 text-[12px] font-medium text-slate-500">
-                        <th className="py-2.5 pl-6 pr-3">Tester</th>
+                        <th className="py-2.5 pl-6 pr-3">Name</th>
                         <th className="py-2.5 px-3">Track</th>
-                        <th className="py-2.5 px-3">Started</th>
-                        <th className="py-2.5 px-3">Status</th>
-                        <th className="py-2.5 px-3 text-right">Bugs</th>
-                        <th className="py-2.5 px-3 text-right">E / M / H / SH</th>
-                        <th className="py-2.5 pl-3 pr-6 text-right">Score</th>
+                        <th className="py-2.5 px-3">Timing</th>
+                        <th className="py-2.5 px-3 text-center">Bugs</th>
+                        <th className="py-2.5 px-3 text-center">Exact</th>
+                        <th className="py-2.5 px-3 text-center">Auto</th>
+                        <th className="py-2.5 px-3 text-center">Manual</th>
+                        <th className="py-2.5 px-3 text-center">Final</th>
+                        <th className="py-2.5 px-3 text-center">Decision</th>
+                        <th className="py-2.5 pl-3 pr-6 text-right">Action</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-slate-100 text-[13px]">
-                      {filteredSessions.map((s) => (
-                        <tr
-                          key={s.id}
-                          onClick={() => setSelectedSession(s)}
-                          className="hover:bg-slate-50 cursor-pointer transition-colors"
-                        >
-                          <td className="py-3.5 pl-6 pr-3 min-w-[210px]">
-                            <p className="font-medium text-slate-950">{s.fullName}</p>
-                            <p className="text-[12px] text-slate-500">{s.email}</p>
-                          </td>
-                          <td className="py-3.5 px-3 text-slate-600 whitespace-nowrap">
-                            {s.track}
-                          </td>
-                          <td className="py-3.5 px-3 text-slate-600 whitespace-nowrap font-mono text-[12px] tabular-nums">
-                            {formatDateTime(s.startedAt)}
-                          </td>
-                          <td
-                            className={`py-3.5 px-3 whitespace-nowrap ${statusClass(s.status)}`}
+                      {filteredSessions.map((s) => {
+                        const timing = getTimingBadge(s);
+                        const autoScore = s.submission ? s.submission.totalPoints : 0;
+                        const manualScore = getManualScore(s.id);
+                        const finalScore = getFinalScore(s);
+                        const decision = getDecisionBadge(s, finalScore);
+                        const isConfirming = confirmDeleteId === s.id;
+                        const isDeleting = deletingId === s.id;
+
+                        return (
+                          <tr
+                            key={s.id}
+                            onClick={() => setSelectedSession(s)}
+                            className="hover:bg-slate-50 cursor-pointer transition-colors"
                           >
-                            {statusLabel(s.status)}
-                          </td>
-                          <td className="py-3.5 px-3 text-right font-mono tabular-nums text-slate-800">
-                            {s.bugs.length}
-                          </td>
-                          <td className="py-3.5 px-3 text-right font-mono tabular-nums text-[12px] text-slate-600 whitespace-nowrap">
-                            {s.submission
-                              ? `${tierPoints(s, 'Easy').toFixed(1)} / ${tierPoints(s, 'Medium').toFixed(1)} / ${tierPoints(s, 'Hard').toFixed(1)} / ${tierPoints(s, 'Super Hard').toFixed(1)}`
-                              : '—'}
-                          </td>
-                          <td className="py-3.5 pl-3 pr-6 text-right font-mono tabular-nums font-semibold text-slate-950 whitespace-nowrap">
-                            {s.submission ? `${s.submission.totalPoints.toFixed(1)} / 20.0` : '—'}
-                          </td>
-                        </tr>
-                      ))}
+                            <td className="py-3.5 pl-6 pr-3 min-w-[200px]">
+                              <p className="font-semibold text-slate-950">{s.fullName}</p>
+                              <p className="text-[12px] text-slate-500">{s.email}</p>
+                            </td>
+                            <td className="py-3.5 px-3 whitespace-nowrap">
+                              <p className="text-slate-700 font-medium">
+                                {s.track === 'QA Testing & Automation' ? 'QA' : s.track}
+                              </p>
+                              <p className="text-[11.5px] font-mono text-slate-400 tabular-nums">
+                                {formatDateTime(s.startedAt)}
+                              </p>
+                            </td>
+                            <td className="py-3.5 px-3 whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11.5px] font-semibold ${timing.className}`}
+                              >
+                                {timing.label}
+                              </span>
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-mono tabular-nums text-slate-800">
+                              {s.bugs.length}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-mono tabular-nums text-slate-700 whitespace-nowrap">
+                              {s.submission ? `${s.submission.exactCount}/20` : '0/20'}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-mono tabular-nums text-slate-800">
+                              {s.submission ? autoScore.toFixed(1) : '0'}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-mono tabular-nums text-slate-600">
+                              {manualScore}
+                            </td>
+                            <td className="py-3.5 px-3 text-center font-mono tabular-nums font-bold text-slate-950">
+                              {s.submission || manualScore !== 0 ? finalScore.toFixed(1) : '0'}
+                            </td>
+                            <td className="py-3.5 px-3 text-center whitespace-nowrap">
+                              <span
+                                className={`inline-flex items-center px-2.5 py-1 rounded-full text-[11.5px] font-semibold ${decision.className}`}
+                              >
+                                {decision.label}
+                              </span>
+                            </td>
+                            <td
+                              className="py-3.5 pl-3 pr-6 text-right whitespace-nowrap"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => void handleDeleteSession(s.id)}
+                                className={`px-3.5 py-1.5 text-[12px] font-medium rounded-full border transition-colors cursor-pointer disabled:opacity-50 ${
+                                  isConfirming
+                                    ? 'bg-red-600 text-white border-red-600 hover:bg-red-700'
+                                    : 'bg-white text-slate-700 border-slate-200 hover:bg-red-50 hover:text-red-700 hover:border-red-200'
+                                }`}
+                              >
+                                {isDeleting
+                                  ? 'Deleting...'
+                                  : isConfirming
+                                    ? 'Confirm?'
+                                    : 'Delete'}
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
@@ -847,7 +1031,7 @@ export function AdminDashboard({
             </div>
 
             <div className="flex-1 overflow-y-auto p-6 space-y-6">
-              <div className="grid grid-cols-3 gap-3">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                 <div className="border border-slate-200 rounded-lg p-3">
                   <p className="text-[11.5px] text-slate-500">Status</p>
                   <p className={`text-[13.5px] mt-0.5 ${statusClass(selectedSession.status)}`}>
@@ -855,7 +1039,7 @@ export function AdminDashboard({
                   </p>
                 </div>
                 <div className="border border-slate-200 rounded-lg p-3">
-                  <p className="text-[11.5px] text-slate-500">Final Score</p>
+                  <p className="text-[11.5px] text-slate-500">Auto Score</p>
                   <p className="text-[14px] font-mono font-bold text-slate-950 mt-0.5 tabular-nums">
                     {selectedSession.submission
                       ? `${selectedSession.submission.totalPoints.toFixed(1)} / 20.0`
@@ -863,9 +1047,31 @@ export function AdminDashboard({
                   </p>
                 </div>
                 <div className="border border-slate-200 rounded-lg p-3">
-                  <p className="text-[11.5px] text-slate-500">Bugs Logged</p>
+                  <label
+                    htmlFor="admin-manual-score"
+                    className="block text-[11.5px] text-slate-500"
+                  >
+                    Manual Bonus
+                  </label>
+                  <input
+                    id="admin-manual-score"
+                    type="number"
+                    step="0.5"
+                    value={getManualScore(selectedSession.id)}
+                    onChange={(e) => {
+                      const val = Number.parseFloat(e.target.value);
+                      setManualScores((prev) => ({
+                        ...prev,
+                        [selectedSession.id]: Number.isFinite(val) ? val : 0,
+                      }));
+                    }}
+                    className="mt-0.5 w-full font-mono text-[14px] font-bold text-slate-950 bg-slate-50 border border-slate-200 rounded px-2 py-0.5 focus:outline-none focus:border-[#0F766E] tabular-nums"
+                  />
+                </div>
+                <div className="border border-slate-200 rounded-lg p-3">
+                  <p className="text-[11.5px] text-slate-500">Final Score</p>
                   <p className="text-[14px] font-mono font-bold text-slate-950 mt-0.5 tabular-nums">
-                    {selectedSession.bugs.length}
+                    {getFinalScore(selectedSession).toFixed(1)}
                   </p>
                 </div>
               </div>
