@@ -345,7 +345,6 @@ export function AdminDashboard({
 
     const unsubLocal = subscribeLocalRealtime(scheduleReload);
     let unsubWs = () => {};
-    let fallbackTimer: number | null = null;
 
     if (usingSupabase && adminAuth.accessToken) {
       unsubWs = subscribeToSupabaseRealtime(
@@ -353,15 +352,10 @@ export function AdminDashboard({
         scheduleReload,
         (status) => setRealtimeStatus(status),
       );
-      // Lightweight fallback sync in case Realtime publication isn't enabled yet
-      fallbackTimer = window.setInterval(() => {
-        void loadRemote(true);
-      }, 8000);
     }
 
     return () => {
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
       unsubLocal();
       unsubWs();
     };
