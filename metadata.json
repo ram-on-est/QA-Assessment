@@ -1,0 +1,6 @@
+{
+  "name": "BugLab",
+  "description": "A SauceDemo-inspired QA bug testing platform with defect-injected storefront personas, automated bug scanning, and exportable report generation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
