@@ -78,6 +78,16 @@ export interface DiagnosticEvent {
   selector?: string;
 }
 
+export interface BugAttachment {
+  id: string;
+  name: string;
+  url: string;
+  storagePath?: string;
+  mimeType: string;
+  size: number;
+  uploadedAt: string;
+}
+
 export interface BugRecord {
   id: string;
   ruleId?: string;
@@ -95,6 +105,7 @@ export interface BugRecord {
   stepsToReproduce: string[];
   evidence: string;
   notes: string;
+  attachments?: BugAttachment[];
   createdAt: string;
   updatedAt: string;
 }

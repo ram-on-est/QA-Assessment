@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Plus, Search, Trash2 } from 'lucide-react';
+import { Paperclip, Plus, Search, Trash2 } from 'lucide-react';
 import { ROUTE_LABELS, TOTAL_HIDDEN_BUGS } from '../data/catalog';
 import { severityWeight } from '../engine/defectMatrix';
 import type { BugCategory, BugRecord, BugSeverity, BugStatus } from '../types';
@@ -250,7 +250,15 @@ export function BugLog({
                     </td>
                     <td className="py-3.5 px-3 min-w-[260px]">
                       <p className="font-medium text-slate-950 leading-snug">{bug.title}</p>
-                      <p className="text-[12px] text-slate-500 mt-0.5">{bug.source}</p>
+                      <p className="text-[12px] text-slate-500 mt-0.5 flex items-center gap-2">
+                        <span>{bug.source}</span>
+                        {bug.attachments && bug.attachments.length > 0 && (
+                          <span className="inline-flex items-center gap-1 text-slate-600">
+                            <Paperclip className="w-3 h-3" />
+                            {bug.attachments.length}
+                          </span>
+                        )}
+                      </p>
                     </td>
                     <td className="py-3.5 px-3 text-slate-600 whitespace-nowrap">
                       {bug.category}

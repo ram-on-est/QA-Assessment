@@ -1,7 +1,13 @@
-import { useEffect, useState } from 'react';
-import { Trash2, X, ExternalLink, Copy, Check } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { Trash2, X, ExternalLink, Copy, Check, ImagePlus, Loader2 } from 'lucide-react';
 import { ROUTE_LABELS, SANDBOX_USERNAME } from '../data/catalog';
+import {
+  MAX_ATTACHMENTS_PER_BUG,
+  isExpiredAttachment,
+  uploadBugAttachment,
+} from '../lib/supabase';
 import type {
+  BugAttachment,
   BugCategory,
   BugRecord,
   BugSeverity,
@@ -33,6 +39,7 @@ interface BugDrawerProps {
   ) => void;
   onDelete?: (id: string) => void;
   onReproduce?: (route: SandboxRoute) => void;
+  sessionId?: string | null;
 }
 
 const SEVERITIES: BugSeverity[] = ['Critical', 'High', 'Medium', 'Low'];
@@ -57,6 +64,7 @@ export function BugDrawer({
   onSave,
   onDelete,
   onReproduce,
+  sessionId = null,
 }: BugDrawerProps) {
   const [title, setTitle] = useState('');
   const [severity, setSeverity] = useState<BugSeverity>('High');
@@ -69,6 +77,10 @@ export function BugDrawer({
   const [stepsText, setStepsText] = useState('');
   const [evidence, setEvidence] = useState('');
   const [notes, setNotes] = useState('');
+  const [attachments, setAttachments] = useState<BugAttachment[]>([]);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState(false);
 
@@ -89,6 +101,7 @@ export function BugDrawer({
       setStepsText(bug.stepsToReproduce.join('\n'));
       setEvidence(bug.evidence);
       setNotes(bug.notes);
+      setAttachments((bug.attachments || []).filter((a) => !isExpiredAttachment(a)));
     } else {
       setTitle(draftDefaults?.title || '');
       setSeverity(draftDefaults?.severity || 'High');
@@ -104,10 +117,39 @@ export function BugDrawer({
       );
       setEvidence(draftDefaults?.evidence || '');
       setNotes('');
+      setAttachments([]);
     }
+    setAttachmentError(null);
+    setUploadingImage(false);
   }, [open, mode, bug, draftDefaults]);
 
   if (!open) return null;
+
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setAttachmentError(null);
+    const remaining = MAX_ATTACHMENTS_PER_BUG - attachments.length;
+    if (remaining <= 0) {
+      setAttachmentError(`Maximum ${MAX_ATTACHMENTS_PER_BUG} images per bug report.`);
+      return;
+    }
+    const queue = Array.from(files).slice(0, remaining);
+    setUploadingImage(true);
+    const uploaded: BugAttachment[] = [];
+    for (const file of queue) {
+      const res = await uploadBugAttachment(sessionId, file);
+      if ('error' in res) {
+        setAttachmentError(res.error);
+      } else {
+        uploaded.push(res.attachment);
+      }
+    }
+    if (uploaded.length > 0) {
+      setAttachments((prev) => [...prev, ...uploaded].slice(0, MAX_ATTACHMENTS_PER_BUG));
+    }
+    setUploadingImage(false);
+    if (fileInputRef.current) fileInputRef.current.value = '';
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -141,6 +183,7 @@ export function BugDrawer({
         stepsToReproduce: steps,
         evidence: evidence.trim(),
         notes: notes.trim(),
+        attachments: attachments.filter((a) => !isExpiredAttachment(a)),
       },
       mode === 'edit' && bug ? bug.id : undefined,
     );
@@ -384,6 +427,81 @@ export function BugDrawer({
               placeholder="Additional triage context or impact..."
               className="w-full p-2.5 text-[13px] text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:border-[#0F766E] resize-none"
             />
+          </div>
+
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1.5">
+              <label className="block text-[12px] font-medium text-slate-600">
+                Screenshot Attachments ({attachments.length}/{MAX_ATTACHMENTS_PER_BUG})
+              </label>
+              <span className="text-[11px] text-slate-400">Auto-deleted after 1 day</span>
+            </div>
+
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              multiple
+              onChange={(e) => void handleFilesSelected(e.target.files)}
+              className="hidden"
+            />
+
+            {attachments.length < MAX_ATTACHMENTS_PER_BUG && (
+              <button
+                type="button"
+                disabled={uploadingImage}
+                onClick={() => fileInputRef.current?.click()}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  void handleFilesSelected(e.dataTransfer.files);
+                }}
+                className="w-full py-3 px-4 border border-dashed border-slate-300 rounded-lg bg-slate-50/70 hover:bg-slate-100/70 hover:border-slate-400 text-[12.5px] text-slate-600 flex items-center justify-center gap-2 transition-colors cursor-pointer disabled:opacity-60"
+              >
+                {uploadingImage ? (
+                  <>
+                    <Loader2 className="w-4 h-4 animate-spin text-[#0F766E]" />
+                    <span>Uploading image...</span>
+                  </>
+                ) : (
+                  <>
+                    <ImagePlus className="w-4 h-4 text-slate-500" />
+                    <span>Click or drop screenshot (PNG, JPG, WEBP, GIF · max 5 MB)</span>
+                  </>
+                )}
+              </button>
+            )}
+
+            {attachmentError && (
+              <p className="mt-1.5 text-[12px] text-red-700">{attachmentError}</p>
+            )}
+
+            {attachments.length > 0 && (
+              <div className="mt-2.5 grid grid-cols-3 gap-2.5">
+                {attachments.map((att) => (
+                  <div
+                    key={att.id}
+                    className="relative group rounded-lg overflow-hidden border border-slate-200 bg-slate-50 aspect-[4/3]"
+                  >
+                    <img
+                      src={att.url}
+                      alt={att.name}
+                      className="w-full h-full object-cover"
+                    />
+                    <button
+                      type="button"
+                      aria-label={`Remove ${att.name}`}
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((item) => item.id !== att.id))
+                      }
+                      className="absolute top-1 right-1 p-1 rounded-full bg-slate-950/75 text-white hover:bg-red-600 transition-colors cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
 
           <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-3">

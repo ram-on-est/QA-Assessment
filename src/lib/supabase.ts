@@ -1,4 +1,5 @@
 import type {
+  BugAttachment,
   BugRecord,
   SubmissionResult,
   TesterActivityLog,
@@ -27,6 +28,48 @@ const SUPABASE_ANON_KEY = (
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
+}
+
+export const NO_HIRE_RETENTION_DAYS = 3;
+export const NO_HIRE_RETENTION_MS = NO_HIRE_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+export const ATTACHMENT_RETENTION_DAYS = 1;
+export const ATTACHMENT_RETENTION_MS = ATTACHMENT_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+export const MAX_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+export const MAX_ATTACHMENTS_PER_BUG = 3;
+
+export function isExpiredAttachment(att: BugAttachment): boolean {
+  const uploadedMs = new Date(att.uploadedAt).getTime();
+  if (Number.isNaN(uploadedMs)) return false;
+  return Date.now() - uploadedMs >= ATTACHMENT_RETENTION_MS;
+}
+
+export function isExpiredNoHireSession(
+  record: TesterSessionRecord,
+  manualScore = 0,
+): boolean {
+  if (!record.submission || !record.submittedAt) return false;
+  const finalScore = record.submission.totalPoints + manualScore;
+  if (finalScore >= 10) return false;
+  const submittedMs = new Date(record.submittedAt).getTime();
+  if (Number.isNaN(submittedMs)) return false;
+  return Date.now() - submittedMs >= NO_HIRE_RETENTION_MS;
+}
+
+const syncedSessionIds = new Set<string>();
+const inFlightSessionSyncs = new Map<string, Promise<boolean>>();
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs = 12_000,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
 }
 
 function getHeaders(accessToken?: string): Record<string, string> {
@@ -194,58 +237,222 @@ export async function syncSessionToSupabase(session: {
   batchCode: string;
   startedAt: string;
   status?: 'in_progress' | 'submitted' | 'auto_submitted';
-}): Promise<void> {
-  if (!isSupabaseConfigured()) return;
+}): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
+  if (syncedSessionIds.has(session.id)) return true;
+
+  const existing = inFlightSessionSyncs.get(session.id);
+  if (existing) return existing;
+
+  const promise = (async () => {
+    try {
+      const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_sessions`, {
+        method: 'POST',
+        headers: getHeaders(),
+        body: JSON.stringify({
+          id: session.id,
+          full_name: session.fullName,
+          email: session.email,
+          track: session.track,
+          batch_code: session.batchCode,
+          started_at: session.startedAt,
+          status: session.status || 'in_progress',
+        }),
+      });
+      if (res.ok || res.status === 409) {
+        syncedSessionIds.add(session.id);
+        if (res.ok) notifyLocalRealtime();
+        return true;
+      }
+      return false;
+    } catch {
+      // Non-blocking sync failure keeps local assessment running smoothly
+      return false;
+    } finally {
+      inFlightSessionSyncs.delete(session.id);
+    }
+  })();
+
+  inFlightSessionSyncs.set(session.id, promise);
+  return promise;
+}
+
+export async function waitForSessionSync(sessionId: string): Promise<void> {
+  const pending = inFlightSessionSyncs.get(sessionId);
+  if (pending) {
+    await pending;
+  }
+}
+
+async function compressImageToDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read image file.'));
+    reader.onload = () => {
+      const img = new Image();
+      img.onerror = () => reject(new Error('Invalid image file.'));
+      img.onload = () => {
+        const maxWidth = 960;
+        const scale = img.width > maxWidth ? maxWidth / img.width : 1;
+        const width = Math.max(1, Math.round(img.width * scale));
+        const height = Math.max(1, Math.round(img.height * scale));
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(String(reader.result));
+          return;
+        }
+        ctx.drawImage(img, 0, 0, width, height);
+        resolve(canvas.toDataURL('image/jpeg', 0.72));
+      };
+      img.src = String(reader.result);
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+export async function uploadBugAttachment(
+  sessionId: string | null,
+  file: File,
+): Promise<{ attachment: BugAttachment } | { error: string }> {
+  const allowed = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+  if (!allowed.includes(file.type)) {
+    return { error: 'Only PNG, JPG, WEBP, or GIF images are supported.' };
+  }
+  if (file.size > MAX_ATTACHMENT_BYTES) {
+    return { error: 'Each image must be 5 MB or smaller.' };
+  }
+
+  const uploadedAt = new Date().toISOString();
+  const safeId =
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID().replace(/-/g, '').slice(0, 12)
+      : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  const ext =
+    file.type === 'image/png'
+      ? 'png'
+      : file.type === 'image/webp'
+        ? 'webp'
+        : file.type === 'image/gif'
+          ? 'gif'
+          : 'jpg';
+  const safeFolder = (sessionId || 'local').replace(/[^a-zA-Z0-9_-]/g, '');
+  const storagePath = `${safeFolder}/${safeId}.${ext}`;
+
+  if (isSupabaseConfigured() && /^https?:\/\//i.test(SUPABASE_URL)) {
+    try {
+      const headers: Record<string, string> = {
+        apikey: SUPABASE_ANON_KEY,
+        'Content-Type': file.type,
+      };
+      if (SUPABASE_ANON_KEY && !SUPABASE_ANON_KEY.startsWith('sb_')) {
+        headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
+      }
+      const res = await fetchWithTimeout(
+        `${SUPABASE_URL}/storage/v1/object/bug-attachments/${storagePath}`,
+        {
+          method: 'POST',
+          headers,
+          body: file,
+        },
+        15_000,
+      );
+      if (res.ok) {
+        return {
+          attachment: {
+            id: `ATT-${safeId.toUpperCase()}`,
+            name: file.name,
+            url: `${SUPABASE_URL}/storage/v1/object/public/bug-attachments/${storagePath}`,
+            storagePath,
+            mimeType: file.type,
+            size: file.size,
+            uploadedAt,
+          },
+        };
+      }
+    } catch {
+      // Fall through to compact local data URL preview if Storage bucket isn't ready
+    }
+  }
+
   try {
-    const res = await fetch(`${SUPABASE_URL}/rest/v1/qa_sessions`, {
-      method: 'POST',
-      headers: getHeaders(),
-      body: JSON.stringify({
-        id: session.id,
-        full_name: session.fullName,
-        email: session.email,
-        track: session.track,
-        batch_code: session.batchCode,
-        started_at: session.startedAt,
-        status: session.status || 'in_progress',
-      }),
-    });
-    if (res.ok) notifyLocalRealtime();
+    const dataUrl = await compressImageToDataUrl(file);
+    return {
+      attachment: {
+        id: `ATT-${safeId.toUpperCase()}`,
+        name: file.name,
+        url: dataUrl,
+        mimeType: 'image/jpeg',
+        size: file.size,
+        uploadedAt,
+      },
+    };
   } catch {
-    // Non-blocking sync failure keeps local assessment running smoothly
+    return { error: 'Could not process image attachment.' };
   }
 }
 
 export async function syncBugToSupabase(sessionId: string, bug: BugRecord): Promise<void> {
   if (!isSupabaseConfigured()) return;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/qa_bugs`, {
+    await waitForSessionSync(sessionId);
+    const activeAttachments = (bug.attachments || []).filter((a) => !isExpiredAttachment(a));
+    const basePayload: Record<string, unknown> = {
+      id: bug.id,
+      session_id: sessionId,
+      rule_id: bug.ruleId || null,
+      difficulty: bug.difficulty || null,
+      title: bug.title,
+      severity: bug.severity,
+      status: bug.status,
+      category: bug.category,
+      route: bug.route,
+      selector: bug.selector,
+      source: bug.source,
+      expected: bug.expected,
+      actual: bug.actual,
+      steps_to_reproduce: bug.stepsToReproduce,
+      evidence: bug.evidence,
+      notes: bug.notes,
+      created_at: bug.createdAt,
+      updated_at: bug.updatedAt,
+    };
+
+    let res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_bugs`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify({
-        id: bug.id,
-        session_id: sessionId,
-        rule_id: bug.ruleId || null,
-        difficulty: bug.difficulty || null,
-        title: bug.title,
-        severity: bug.severity,
-        status: bug.status,
-        category: bug.category,
-        route: bug.route,
-        selector: bug.selector,
-        source: bug.source,
-        expected: bug.expected,
-        actual: bug.actual,
-        steps_to_reproduce: bug.stepsToReproduce,
-        evidence: bug.evidence,
-        notes: bug.notes,
-        created_at: bug.createdAt,
-        updated_at: bug.updatedAt,
+        ...basePayload,
+        attachments: activeAttachments,
       }),
     });
+
+    // Backward-compatible retry if schema migration for `attachments` hasn't been run yet
+    if (res.status === 400) {
+      const errText = await res.clone().text().catch(() => '');
+      if (errText.toLowerCase().includes('attachments')) {
+        res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_bugs`, {
+          method: 'POST',
+          headers: getHeaders(),
+          body: JSON.stringify(basePayload),
+        });
+      }
+    }
+
+    if (res.ok) notifyLocalRealtime();
   } catch {
     // Non-blocking
   }
+}
+
+function ensureUniqueSubmissionId(rawId: string, sessionId: string): string {
+  const id = (rawId || '').trim();
+  if (/^SUB-\d{1,4}$/i.test(id)) {
+    return `SUB-${sessionId.replace(/^SES-/i, '')}-${id.slice(4)}`;
+  }
+  return id || `SUB-${sessionId.replace(/^SES-/i, '')}-${Date.now().toString(36).toUpperCase()}`;
 }
 
 export async function syncSubmissionToSupabase(
@@ -253,46 +460,55 @@ export async function syncSubmissionToSupabase(
   candidateEmail: string,
   submission: SubmissionResult,
   note = '',
-): Promise<void> {
-  if (!isSupabaseConfigured()) return;
+): Promise<boolean> {
+  if (!isSupabaseConfigured()) return false;
   const tierPts = (tier: string) =>
     submission.byTier.find((t) => t.difficulty === tier)?.points || 0;
 
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/qa_submissions`, {
+    await waitForSessionSync(sessionId);
+    const body = JSON.stringify({
+      id: ensureUniqueSubmissionId(submission.id, sessionId),
+      session_id: sessionId,
+      candidate_name: submission.candidateName,
+      candidate_email: candidateEmail,
+      total_points: submission.totalPoints,
+      max_points: submission.maxPoints,
+      percentage: submission.percentage,
+      exact_count: submission.exactCount,
+      partial_count: submission.partialCount,
+      unmatched_count: submission.unmatchedCount,
+      missed_count: submission.missedCount,
+      easy_points: tierPts('Easy'),
+      medium_points: tierPts('Medium'),
+      hard_points: tierPts('Hard'),
+      super_hard_points: tierPts('Super Hard'),
+      auto_submitted: Boolean(submission.autoSubmitted),
+      note,
+      items: submission.items,
+      submitted_at: submission.submittedAt,
+    });
+    const res = await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_submissions`, {
       method: 'POST',
       headers: getHeaders(),
-      body: JSON.stringify({
-        id: submission.id,
-        session_id: sessionId,
-        candidate_name: submission.candidateName,
-        candidate_email: candidateEmail,
-        total_points: submission.totalPoints,
-        max_points: submission.maxPoints,
-        percentage: submission.percentage,
-        exact_count: submission.exactCount,
-        partial_count: submission.partialCount,
-        unmatched_count: submission.unmatchedCount,
-        missed_count: submission.missedCount,
-        easy_points: tierPts('Easy'),
-        medium_points: tierPts('Medium'),
-        hard_points: tierPts('Hard'),
-        super_hard_points: tierPts('Super Hard'),
-        auto_submitted: Boolean(submission.autoSubmitted),
-        note,
-        items: submission.items,
-        submitted_at: submission.submittedAt,
-      }),
+      body,
+      keepalive: body.length < 50_000,
     });
+    if (res.ok) notifyLocalRealtime();
+    return res.ok || res.status === 409;
   } catch {
     // Non-blocking
+    return false;
   }
 }
 
 export async function syncActivityLogToSupabase(log: TesterActivityLog): Promise<void> {
   if (!isSupabaseConfigured()) return;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/qa_activity_logs`, {
+    if (log.sessionId) {
+      await waitForSessionSync(log.sessionId);
+    }
+    await fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_activity_logs`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify({
@@ -333,16 +549,16 @@ export async function fetchAdminDataFromSupabase(
   };
   try {
     const [sessionsRes, bugsRes, submissionsRes, logsRes] = await Promise.all([
-      fetch(`${SUPABASE_URL}/rest/v1/qa_sessions?order=started_at.desc&limit=200`, {
+      fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_sessions?order=started_at.desc&limit=300`, {
         headers,
       }),
-      fetch(`${SUPABASE_URL}/rest/v1/qa_bugs?order=created_at.desc&limit=1000`, {
+      fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_bugs?order=created_at.desc&limit=2000`, {
         headers,
       }),
-      fetch(`${SUPABASE_URL}/rest/v1/qa_submissions?order=submitted_at.desc&limit=200`, {
+      fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_submissions?order=submitted_at.desc&limit=300`, {
         headers,
       }),
-      fetch(`${SUPABASE_URL}/rest/v1/qa_activity_logs?order=created_at.desc&limit=500`, {
+      fetchWithTimeout(`${SUPABASE_URL}/rest/v1/qa_activity_logs?order=created_at.desc&limit=500`, {
         headers,
       }),
     ]);
@@ -406,6 +622,71 @@ export async function deleteSessionFromSupabase(
     return { ok: true };
   } catch {
     return { error: 'Unable to reach Supabase REST endpoint.' };
+  }
+}
+
+export async function purgeExpiredNoHireInSupabase(
+  accessToken: string,
+): Promise<{ deleted: number } | { unavailable: true } | { error: string }> {
+  if (!isSupabaseConfigured() || !accessToken || !/^https?:\/\//i.test(SUPABASE_URL)) {
+    return { unavailable: true };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${SUPABASE_URL}/rest/v1/rpc/purge_expired_no_hire_sessions`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      },
+    );
+    if (res.status === 404) {
+      // RPC not installed yet in Supabase SQL Editor
+      return { unavailable: true };
+    }
+    if (!res.ok) {
+      return { error: `Retention cleanup failed (HTTP ${res.status}).` };
+    }
+    const deleted = Number(await res.json().catch(() => 0));
+    return { deleted: Number.isFinite(deleted) ? deleted : 0 };
+  } catch {
+    return { unavailable: true };
+  }
+}
+
+export async function purgeExpiredAttachmentsInSupabase(
+  accessToken: string,
+): Promise<{ deleted: number } | { unavailable: true } | { error: string }> {
+  if (!isSupabaseConfigured() || !accessToken || !/^https?:\/\//i.test(SUPABASE_URL)) {
+    return { unavailable: true };
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${SUPABASE_URL}/rest/v1/rpc/purge_expired_bug_attachments`,
+      {
+        method: 'POST',
+        headers: {
+          apikey: SUPABASE_ANON_KEY,
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: '{}',
+      },
+    );
+    if (res.status === 404) {
+      return { unavailable: true };
+    }
+    if (!res.ok) {
+      return { error: `Attachment cleanup failed (HTTP ${res.status}).` };
+    }
+    const deleted = Number(await res.json().catch(() => 0));
+    return { deleted: Number.isFinite(deleted) ? deleted : 0 };
+  } catch {
+    return { unavailable: true };
   }
 }
 
@@ -623,7 +904,7 @@ export async function syncLocalSessionsToSupabase(
           method: 'POST',
           headers,
           body: JSON.stringify({
-            id: sub.id,
+            id: ensureUniqueSubmissionId(sub.id, s.id),
             session_id: s.id,
             candidate_name: sub.candidateName,
             candidate_email: s.email,

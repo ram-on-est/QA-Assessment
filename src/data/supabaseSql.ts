@@ -40,6 +40,7 @@ create table if not exists public.qa_sessions (
 
 create index if not exists idx_qa_sessions_email on public.qa_sessions (lower(email));
 create index if not exists idx_qa_sessions_started_at on public.qa_sessions (started_at desc);
+create index if not exists idx_qa_sessions_status on public.qa_sessions (status);
 
 -- 3. Individual bugs logged by testers
 create table if not exists public.qa_bugs (
@@ -59,10 +60,15 @@ create table if not exists public.qa_bugs (
   steps_to_reproduce jsonb not null default '[]'::jsonb,
   evidence text not null default '',
   notes text not null default '',
+  attachments jsonb not null default '[]'::jsonb,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now(),
   primary key (session_id, id)
 );
+
+-- Safe migration if qa_bugs already existed before attachments support
+alter table public.qa_bugs
+  add column if not exists attachments jsonb not null default '[]'::jsonb;
 
 create index if not exists idx_qa_bugs_session_id on public.qa_bugs (session_id);
 create index if not exists idx_qa_bugs_severity on public.qa_bugs (severity);
@@ -92,6 +98,7 @@ create table if not exists public.qa_submissions (
 
 create index if not exists idx_qa_submissions_submitted_at on public.qa_submissions (submitted_at desc);
 create index if not exists idx_qa_submissions_session_id on public.qa_submissions (session_id);
+create index if not exists idx_qa_submissions_retention on public.qa_submissions (session_id, submitted_at desc, total_points);
 
 -- 5. Full tester activity logs (visible only to admins)
 create table if not exists public.qa_activity_logs (
@@ -221,6 +228,140 @@ do $$
 begin
   alter publication supabase_realtime add table public.qa_activity_logs;
 exception when duplicate_object then null;
+end $$;
+
+-- 3-day data retention for Failed / No Hire submissions (latest score < 10.0 pts)
+create or replace function public.purge_expired_no_hire_sessions()
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_deleted integer := 0;
+begin
+  if auth.uid() is not null and not public.is_qa_admin() then
+    raise exception 'forbidden: admin access required';
+  end if;
+
+  with latest_subs as (
+    select distinct on (session_id)
+      session_id,
+      total_points,
+      submitted_at
+    from public.qa_submissions
+    order by session_id, submitted_at desc
+  ),
+  expired as (
+    select session_id
+    from latest_subs
+    where total_points < 10
+      and submitted_at < now() - interval '3 days'
+  ),
+  del_logs as (
+    delete from public.qa_activity_logs
+    where session_id in (select session_id from expired)
+  ),
+  del_sessions as (
+    delete from public.qa_sessions
+    where id in (select session_id from expired)
+    returning id
+  )
+  select count(*) into v_deleted from del_sessions;
+
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_expired_no_hire_sessions() from public, anon;
+grant execute on function public.purge_expired_no_hire_sessions() to authenticated;
+
+-- Image attachments storage bucket (max 5 MB, images only)
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+  'bug-attachments',
+  'bug-attachments',
+  true,
+  5242880,
+  array['image/png', 'image/jpeg', 'image/webp', 'image/gif']
+)
+on conflict (id) do update set
+  public = true,
+  file_size_limit = 5242880,
+  allowed_mime_types = array['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
+drop policy if exists "bug_attachments_public_read" on storage.objects;
+create policy "bug_attachments_public_read"
+  on storage.objects for select
+  using (bucket_id = 'bug-attachments');
+
+drop policy if exists "bug_attachments_public_upload" on storage.objects;
+create policy "bug_attachments_public_upload"
+  on storage.objects for insert
+  with check (bucket_id = 'bug-attachments');
+
+drop policy if exists "bug_attachments_admin_delete" on storage.objects;
+create policy "bug_attachments_admin_delete"
+  on storage.objects for delete
+  using (bucket_id = 'bug-attachments' and public.is_qa_admin());
+
+-- 1-day data retention for uploaded bug screenshot attachments
+create or replace function public.purge_expired_bug_attachments()
+returns integer
+language plpgsql
+security definer
+set search_path = public, storage
+as $$
+declare
+  v_deleted integer := 0;
+begin
+  if auth.uid() is not null and not public.is_qa_admin() then
+    raise exception 'forbidden: admin access required';
+  end if;
+
+  update public.qa_bugs b
+  set attachments = coalesce((
+    select jsonb_agg(att)
+    from jsonb_array_elements(b.attachments) as att
+    where coalesce((att ->> 'uploadedAt')::timestamptz, b.created_at) >= now() - interval '1 day'
+  ), '[]'::jsonb)
+  where jsonb_array_length(b.attachments) > 0
+    and exists (
+      select 1
+      from jsonb_array_elements(b.attachments) as att
+      where coalesce((att ->> 'uploadedAt')::timestamptz, b.created_at) < now() - interval '1 day'
+    );
+
+  with removed as (
+    delete from storage.objects
+    where bucket_id = 'bug-attachments'
+      and created_at < now() - interval '1 day'
+    returning id
+  )
+  select count(*) into v_deleted from removed;
+
+  return v_deleted;
+end;
+$$;
+
+revoke all on function public.purge_expired_bug_attachments() from public, anon;
+grant execute on function public.purge_expired_bug_attachments() to authenticated;
+
+-- Optional: schedule automatic cleanup via pg_cron (enable pg_cron in Database -> Extensions)
+do $$
+begin
+  perform cron.schedule(
+    'buglab-purge-no-hire-3d',
+    '0 3 * * *',
+    $job$select public.purge_expired_no_hire_sessions();$job$
+  );
+  perform cron.schedule(
+    'buglab-purge-attachments-1d',
+    '0 */6 * * *',
+    $job$select public.purge_expired_bug_attachments();$job$
+  );
+exception when others then
+  null;
 end $$;
 
 -- Seed your admin email (replace with your Supabase Auth email):

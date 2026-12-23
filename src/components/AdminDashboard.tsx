@@ -15,15 +15,22 @@ import { SUPABASE_ENV_SNIPPET, SUPABASE_SCHEMA_SQL } from '../data/supabaseSql';
 import { DEFECT_RULES } from '../engine/defectMatrix';
 import { downloadTextFile } from '../engine/reportGenerator';
 import {
+  ATTACHMENT_RETENTION_MS,
+  NO_HIRE_RETENTION_MS,
   deleteSessionFromSupabase,
   fetchAdminDataFromSupabase,
+  isExpiredAttachment,
+  isExpiredNoHireSession,
   isSupabaseConfigured,
+  purgeExpiredAttachmentsInSupabase,
+  purgeExpiredNoHireInSupabase,
   subscribeLocalRealtime,
   subscribeToSupabaseRealtime,
   syncLocalSessionsToSupabase,
   type RealtimeStatus,
 } from '../lib/supabase';
 import type {
+  BugAttachment,
   BugDifficulty,
   BugRecord,
   BugSeverity,
@@ -154,6 +161,22 @@ function getDecisionBadge(
   return { label: 'No Hire', className: 'bg-red-50 text-red-700' };
 }
 
+function getNoHireExpiryLabel(
+  record: TesterSessionRecord,
+  finalScore: number,
+): string | null {
+  if (!record.submission || !record.submittedAt || finalScore >= 10) return null;
+  const submittedMs = new Date(record.submittedAt).getTime();
+  if (Number.isNaN(submittedMs)) return null;
+  const remainingMs = submittedMs + NO_HIRE_RETENTION_MS - Date.now();
+  if (remainingMs <= 0) return 'Expiring';
+  const remainingHours = Math.ceil(remainingMs / (60 * 60 * 1000));
+  if (remainingHours >= 24) {
+    return `Expires in ${Math.ceil(remainingHours / 24)}d`;
+  }
+  return `Expires in ${remainingHours}h`;
+}
+
 const MANUAL_SCORES_STORAGE_KEY = 'buglab_admin_manual_scores_v1';
 
 function readManualScores(): Record<string, number> {
@@ -194,6 +217,11 @@ function mapSupabaseRows(payload: {
         : [],
       evidence: String(row.evidence ?? ''),
       notes: String(row.notes ?? ''),
+      attachments: Array.isArray(row.attachments)
+        ? (row.attachments as BugAttachment[]).filter(
+            (att) => att && typeof att.url === 'string' && !isExpiredAttachment(att),
+          )
+        : [],
       createdAt: String(row.created_at ?? new Date().toISOString()),
       updatedAt: String(row.updated_at ?? new Date().toISOString()),
     };
@@ -309,6 +337,7 @@ export function AdminDashboard({
   const [bugDifficultyFilter, setBugDifficultyFilter] = useState<BugDifficulty | 'all'>('all');
   const [bugSeverityFilter, setBugSeverityFilter] = useState<BugSeverity | 'all'>('all');
   const [selectedSession, setSelectedSession] = useState<TesterSessionRecord | null>(null);
+  const [previewAttachment, setPreviewAttachment] = useState<BugAttachment | null>(null);
 
   const [remoteSessions, setRemoteSessions] = useState<TesterSessionRecord[] | null>(null);
   const [remoteLogs, setRemoteLogs] = useState<TesterActivityLog[] | null>(null);
@@ -393,31 +422,68 @@ export function AdminDashboard({
     };
   }, [usingSupabase, adminAuth.accessToken, loadRemote]);
 
+  // Run 3-day No Hire & 1-day attachment retention cleanup once on Admin load (no polling)
+  useEffect(() => {
+    if (!usingSupabase || !adminAuth.accessToken) return;
+    let cancelled = false;
+    void (async () => {
+      const [sessionRes, attachRes] = await Promise.all([
+        purgeExpiredNoHireInSupabase(adminAuth.accessToken!),
+        purgeExpiredAttachmentsInSupabase(adminAuth.accessToken!),
+      ]);
+      if (cancelled) return;
+      const purgedSessions = 'deleted' in sessionRes ? sessionRes.deleted : 0;
+      const purgedImages = 'deleted' in attachRes ? attachRes.deleted : 0;
+      if (purgedSessions > 0 || purgedImages > 0) {
+        const parts: string[] = [];
+        if (purgedSessions > 0) {
+          parts.push(
+            `${purgedSessions} expired No Hire session${purgedSessions === 1 ? '' : 's'}`,
+          );
+        }
+        if (purgedImages > 0) {
+          parts.push(
+            `${purgedImages} expired image${purgedImages === 1 ? '' : 's'}`,
+          );
+        }
+        setSyncNotice(`Auto-purged ${parts.join(' and ')}.`);
+        void loadRemote(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [usingSupabase, adminAuth.accessToken, loadRemote]);
+
   const sessions = useMemo(() => {
-    if (!usingSupabase || !remoteSessions) return localSessions;
-    const byId = new Map<string, TesterSessionRecord>();
-    for (const r of remoteSessions) {
-      byId.set(r.id, r);
-    }
-    for (const l of localSessions) {
-      if (!byId.has(l.id)) {
-        byId.set(l.id, l);
-      } else {
-        // Keep richer local submission/bugs if remote row was inserted earlier without them
-        const existing = byId.get(l.id)!;
-        if (!existing.submission && l.submission) {
-          byId.set(l.id, {
-            ...existing,
-            bugs: existing.bugs.length >= l.bugs.length ? existing.bugs : l.bugs,
-            submission: l.submission,
-            submittedAt: l.submittedAt || existing.submittedAt,
-            status: l.status,
-          });
+    const merged: TesterSessionRecord[] = (() => {
+      if (!usingSupabase || !remoteSessions) return localSessions;
+      const byId = new Map<string, TesterSessionRecord>();
+      for (const r of remoteSessions) {
+        byId.set(r.id, r);
+      }
+      for (const l of localSessions) {
+        if (!byId.has(l.id)) {
+          byId.set(l.id, l);
+        } else {
+          // Keep richer local submission/bugs if remote row was inserted earlier without them
+          const existing = byId.get(l.id)!;
+          if (!existing.submission && l.submission) {
+            byId.set(l.id, {
+              ...existing,
+              bugs: existing.bugs.length >= l.bugs.length ? existing.bugs : l.bugs,
+              submission: l.submission,
+              submittedAt: l.submittedAt || existing.submittedAt,
+              status: l.status,
+            });
+          }
         }
       }
-    }
-    return Array.from(byId.values());
-  }, [usingSupabase, remoteSessions, localSessions]);
+      return Array.from(byId.values());
+    })();
+
+    return merged.filter((s) => !isExpiredNoHireSession(s, manualScores[s.id] ?? 0));
+  }, [usingSupabase, remoteSessions, localSessions, manualScores]);
 
   const activityLogs = useMemo(() => {
     if (!usingSupabase || !remoteLogs) return localLogs;
@@ -829,7 +895,7 @@ export function AdminDashboard({
                 </h1>
                 <p className="text-[13.5px] text-slate-500 mt-1">
                   Signed in as {adminAuth.email} · {kpis.totalSessions} session
-                  {kpis.totalSessions === 1 ? '' : 's'} tracked
+                  {kpis.totalSessions === 1 ? '' : 's'} tracked · No Hire (&lt;10 pts) retained 3 days
                 </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
@@ -1004,6 +1070,14 @@ export function AdminDashboard({
                               >
                                 {decision.label}
                               </span>
+                              {(() => {
+                                const expiry = getNoHireExpiryLabel(s, finalScore);
+                                return expiry ? (
+                                  <p className="text-[10.5px] text-slate-400 mt-0.5 font-mono tabular-nums">
+                                    {expiry}
+                                  </p>
+                                ) : null;
+                              })()}
                             </td>
                             <td
                               className="py-3.5 pl-3 pr-6 text-right whitespace-nowrap"
@@ -1588,11 +1662,95 @@ export function AdminDashboard({
                             {bug.evidence || '—'}
                           </p>
                         </div>
+                        {(() => {
+                          const activeAtts = (bug.attachments || []).filter(
+                            (att) => !isExpiredAttachment(att),
+                          );
+                          if (activeAtts.length === 0) return null;
+                          return (
+                            <div className="pt-2 border-t border-slate-100">
+                              <p className="text-[11.5px] font-semibold text-slate-700 mb-2">
+                                Attachments ({activeAtts.length}) · auto-deleted after 1 day
+                              </p>
+                              <div className="grid grid-cols-3 gap-2.5">
+                                {activeAtts.map((att) => {
+                                  const uploadedMs = new Date(att.uploadedAt).getTime();
+                                  const remHours = Number.isNaN(uploadedMs)
+                                    ? 24
+                                    : Math.max(
+                                        1,
+                                        Math.ceil(
+                                          (uploadedMs + ATTACHMENT_RETENTION_MS - Date.now()) /
+                                            (60 * 60 * 1000),
+                                        ),
+                                      );
+                                  return (
+                                    <button
+                                      key={att.id}
+                                      type="button"
+                                      onClick={() => setPreviewAttachment(att)}
+                                      className="text-left group rounded-lg overflow-hidden border border-slate-200 bg-slate-50 hover:border-[#0F766E] transition-colors cursor-pointer"
+                                    >
+                                      <div className="aspect-[4/3] overflow-hidden bg-slate-100">
+                                        <img
+                                          src={att.url}
+                                          alt={att.name}
+                                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform"
+                                        />
+                                      </div>
+                                      <p className="px-2 py-1 text-[10.5px] font-mono text-slate-500 truncate">
+                                        Expires in {remHours}h
+                                      </p>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          );
+                        })()}
                       </div>
                     ))}
                   </div>
                 )}
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {previewAttachment && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center p-4 bg-slate-950/75 backdrop-blur-[2px]"
+          onClick={() => setPreviewAttachment(null)}
+        >
+          <div
+            className="max-w-4xl w-full bg-white rounded-2xl overflow-hidden shadow-2xl border border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
+              <div className="min-w-0">
+                <p className="text-[13.5px] font-semibold text-slate-950 truncate">
+                  {previewAttachment.name}
+                </p>
+                <p className="text-[11.5px] text-slate-500">
+                  Uploaded {formatDateTime(previewAttachment.uploadedAt)} · 1-day retention
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close image preview"
+                onClick={() => setPreviewAttachment(null)}
+                className="p-1.5 text-slate-400 hover:text-slate-900 hover:bg-slate-100 rounded-lg cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="bg-slate-950 flex items-center justify-center max-h-[75vh] overflow-auto p-3">
+              <img
+                src={previewAttachment.url}
+                alt={previewAttachment.name}
+                className="max-h-[70vh] w-auto object-contain rounded"
+              />
             </div>
           </div>
         </div>

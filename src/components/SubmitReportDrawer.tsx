@@ -36,9 +36,11 @@ export function SubmitReportDrawer({
 }: SubmitReportDrawerProps) {
   const [note, setNote] = useState('');
   const [viewMode, setViewMode] = useState<'confirm' | 'results'>('confirm');
+  const [isSubmitting, setIsSubmitting] = useState(false);
 
   useEffect(() => {
     if (open) {
+      setIsSubmitting(false);
       setViewMode(openToResults && submission ? 'results' : 'confirm');
     }
   }, [open, openToResults, submission]);
@@ -49,8 +51,11 @@ export function SubmitReportDrawer({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmitting) return;
+    setIsSubmitting(true);
     onConfirmSubmit(note.trim());
     setViewMode('results');
+    window.setTimeout(() => setIsSubmitting(false), 600);
   };
 
   const handleDownloadReceipt = () => {
@@ -225,11 +230,12 @@ export function SubmitReportDrawer({
                 </button>
                 <button
                   type="submit"
+                  disabled={isSubmitting}
                   data-test="confirm-submit-report"
-                  className="inline-flex items-center gap-2 px-5 py-2.5 text-[13.5px] font-medium text-white bg-[#0F766E] hover:bg-[#0D625C] rounded-lg transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-2 px-5 py-2.5 text-[13.5px] font-medium text-white bg-[#0F766E] hover:bg-[#0D625C] disabled:opacity-60 rounded-lg transition-colors cursor-pointer"
                 >
                   <Send className="w-4 h-4" />
-                  Confirm &amp; Submit
+                  {isSubmitting ? 'Submitting...' : 'Confirm & Submit'}
                 </button>
               </div>
             </div>

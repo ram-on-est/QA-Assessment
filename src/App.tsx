@@ -13,6 +13,8 @@ import { TopBar } from './components/TopBar';
 import { createInitialSeedBugs, generateBugId } from './engine/defectMatrix';
 import { gradeAssessmentSubmission } from './engine/gradingEngine';
 import {
+  isExpiredAttachment,
+  isExpiredNoHireSession,
   refreshSupabaseSession,
   signOutAdminFromSupabase,
   syncActivityLogToSupabase,
@@ -81,11 +83,21 @@ function isAdminLocation(): boolean {
   );
 }
 
+function makeUniqueSuffix(len = 12): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().replace(/-/g, '').slice(0, len).toUpperCase();
+  }
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+    .slice(0, len)
+    .toUpperCase();
+}
+
 function makeSessionId(): string {
-  return `SES-${Date.now().toString(36).toUpperCase()}-${Math.random()
-    .toString(36)
-    .slice(2, 6)
-    .toUpperCase()}`;
+  return `SES-${Date.now().toString(36).toUpperCase()}-${makeUniqueSuffix(10)}`;
+}
+
+function makeLogId(): string {
+  return `LOG-${Date.now().toString(36).toUpperCase()}-${makeUniqueSuffix(8)}`;
 }
 
 function readJson<T>(key: string, fallback: T): T {
@@ -127,7 +139,12 @@ export default function App() {
 
   const [bugs, setBugs] = useState<BugRecord[]>(() => {
     const stored = readJson<BugRecord[] | null>(STORAGE_KEYS.bugs, null);
-    return stored ?? createInitialSeedBugs();
+    if (!stored) return createInitialSeedBugs();
+    return stored.map((b) =>
+      b.attachments
+        ? { ...b, attachments: b.attachments.filter((a) => !isExpiredAttachment(a)) }
+        : b,
+    );
   });
   const [savedReports, setSavedReports] = useState<SavedReport[]>(() =>
     readJson<SavedReport[]>(STORAGE_KEYS.reports, []),
@@ -145,12 +162,21 @@ export default function App() {
   );
 
   // Persistent multi-tester logs & session records for Admin Dashboard
-  const [testerSessions, setTesterSessions] = useState<TesterSessionRecord[]>(() =>
-    readJson<TesterSessionRecord[]>(STORAGE_KEYS.testerSessions, []),
-  );
-  const [activityLogs, setActivityLogs] = useState<TesterActivityLog[]>(() =>
-    readJson<TesterActivityLog[]>(STORAGE_KEYS.activityLogs, []),
-  );
+  // Automatically enforce 3-day retention for failed / No Hire (< 10 pts) sessions
+  const [testerSessions, setTesterSessions] = useState<TesterSessionRecord[]>(() => {
+    const raw = readJson<TesterSessionRecord[]>(STORAGE_KEYS.testerSessions, []);
+    return raw.filter((rec) => !isExpiredNoHireSession(rec));
+  });
+  const [activityLogs, setActivityLogs] = useState<TesterActivityLog[]>(() => {
+    const rawSessions = readJson<TesterSessionRecord[]>(STORAGE_KEYS.testerSessions, []);
+    const expiredIds = new Set(
+      rawSessions.filter((rec) => isExpiredNoHireSession(rec)).map((rec) => rec.id),
+    );
+    const rawLogs = readJson<TesterActivityLog[]>(STORAGE_KEYS.activityLogs, []);
+    return expiredIds.size > 0
+      ? rawLogs.filter((l) => !expiredIds.has(l.sessionId))
+      : rawLogs;
+  });
   const [currentSessionId, setCurrentSessionId] = useState<string | null>(() =>
     readJson<string | null>(STORAGE_KEYS.currentSessionId, null),
   );
@@ -189,6 +215,7 @@ export default function App() {
   const autoSubmittedSessionRef = useRef<string | null>(null);
   const bugsRef = useRef<BugRecord[]>(bugs);
   const submissionCountRef = useRef<number>(submissionCount);
+  const submissionRef = useRef<SubmissionResult | null>(submission);
 
   useEffect(() => {
     bugsRef.current = bugs;
@@ -197,6 +224,10 @@ export default function App() {
   useEffect(() => {
     submissionCountRef.current = submissionCount;
   }, [submissionCount]);
+
+  useEffect(() => {
+    submissionRef.current = submission;
+  }, [submission]);
 
   const [toast, setToast] = useState<string | null>(null);
   const showToast = (msg: string) => setToast(msg);
@@ -220,22 +251,25 @@ export default function App() {
       if (
         nextRemaining === 0 &&
         session.role === 'candidate' &&
+        !submissionRef.current?.autoSubmitted &&
         autoSubmittedSessionRef.current !== session.startedAt
       ) {
         autoSubmittedSessionRef.current = session.startedAt;
+        const activeSid = currentSessionIdRef.current;
         const autoResult: SubmissionResult = {
           ...gradeAssessmentSubmission(
             bugsRef.current,
             session.fullName,
             submissionCountRef.current,
+            activeSid || undefined,
           ),
           autoSubmitted: true,
         };
+        submissionRef.current = autoResult;
         setSubmission(autoResult);
         setSubmissionCount((c) => c + 1);
         setOpenDrawerToResults(true);
         setSubmitDrawerOpen(true);
-        const activeSid = currentSessionIdRef.current;
         if (activeSid) {
           setTesterSessions((prev) =>
             prev.map((rec) =>
@@ -268,7 +302,7 @@ export default function App() {
             );
           })();
           const autoLog: TesterActivityLog = {
-            id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            id: makeLogId(),
             sessionId: activeSid,
             actorName: session.fullName,
             actorEmail: session.email,
@@ -438,7 +472,7 @@ export default function App() {
     const actorEmail = actorOverride?.email || session?.email || '';
     if (!sid) return;
     const log: TesterActivityLog = {
-      id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      id: makeLogId(),
       sessionId: sid,
       actorName,
       actorEmail,
@@ -601,27 +635,16 @@ export default function App() {
     const now = new Date().toISOString();
     const activeSid = currentSessionIdRef.current;
     if (existingId) {
-      let updatedBug: BugRecord | null = null;
-      setBugs((prev) =>
-        prev.map((b) => {
-          if (b.id === existingId) {
-            updatedBug = { ...b, ...payload, updatedAt: now };
-            return updatedBug;
-          }
-          return b;
-        }),
+      const updatedList = bugsRef.current.map((b) =>
+        b.id === existingId ? { ...b, ...payload, updatedAt: now } : b,
       );
+      const updatedBug = updatedList.find((b) => b.id === existingId) || null;
+      bugsRef.current = updatedList;
+      setBugs(updatedList);
       if (activeSid) {
         setTesterSessions((prev) =>
           prev.map((rec) =>
-            rec.id === activeSid
-              ? {
-                  ...rec,
-                  bugs: rec.bugs.map((b) =>
-                    b.id === existingId ? { ...b, ...payload, updatedAt: now } : b,
-                  ),
-                }
-              : rec,
+            rec.id === activeSid ? { ...rec, bugs: updatedList } : rec,
           ),
         );
         if (updatedBug) {
@@ -650,11 +673,13 @@ export default function App() {
         createdAt: now,
         updatedAt: now,
       };
-      setBugs((prev) => [newBug, ...prev]);
+      const nextList = [newBug, ...bugsRef.current];
+      bugsRef.current = nextList;
+      setBugs(nextList);
       if (activeSid) {
         setTesterSessions((prev) =>
           prev.map((rec) =>
-            rec.id === activeSid ? { ...rec, bugs: [newBug, ...rec.bugs] } : rec,
+            rec.id === activeSid ? { ...rec, bugs: nextList } : rec,
           ),
         );
         void (async () => {
@@ -681,13 +706,13 @@ export default function App() {
 
   const handleDeleteBug = (id: string) => {
     const activeSid = currentSessionIdRef.current;
-    setBugs((prev) => prev.filter((b) => b.id !== id));
+    const nextList = bugsRef.current.filter((b) => b.id !== id);
+    bugsRef.current = nextList;
+    setBugs(nextList);
     if (activeSid) {
       setTesterSessions((prev) =>
         prev.map((rec) =>
-          rec.id === activeSid
-            ? { ...rec, bugs: rec.bugs.filter((b) => b.id !== id) }
-            : rec,
+          rec.id === activeSid ? { ...rec, bugs: nextList } : rec,
         ),
       );
     }
@@ -729,11 +754,18 @@ export default function App() {
     setSandboxRoute(route);
   };
 
-  const handleConfirmSubmission = () => {
-    const result = gradeAssessmentSubmission(bugs, session.fullName, submissionCount);
+  const handleConfirmSubmission = (note = '') => {
+    const activeSid = currentSessionIdRef.current;
+    const latestBugs = bugsRef.current;
+    const result = gradeAssessmentSubmission(
+      latestBugs,
+      session.fullName,
+      submissionCountRef.current,
+      activeSid || undefined,
+    );
+    submissionRef.current = result;
     setSubmission(result);
     setSubmissionCount((c) => c + 1);
-    const activeSid = currentSessionIdRef.current;
     if (activeSid) {
       setTesterSessions((prev) =>
         prev.map((rec) =>
@@ -742,8 +774,9 @@ export default function App() {
                 ...rec,
                 status: 'submitted',
                 submittedAt: result.submittedAt,
-                bugs,
+                bugs: latestBugs,
                 submission: result,
+                note: note || rec.note,
               }
             : rec,
         ),
@@ -758,7 +791,7 @@ export default function App() {
           startedAt: session.startedAt,
           status: 'submitted',
         });
-        await syncSubmissionToSupabase(activeSid, session.email, result);
+        await syncSubmissionToSupabase(activeSid, session.email, result, note);
       })();
       appendActivity(
         'Submitted assessment',
@@ -935,6 +968,7 @@ export default function App() {
         mode={drawerMode}
         bug={editingBug}
         draftDefaults={draftDefaults}
+        sessionId={currentSessionId}
         onClose={() => setDrawerOpen(false)}
         onSave={handleSaveBug}
         onDelete={handleDeleteBug}

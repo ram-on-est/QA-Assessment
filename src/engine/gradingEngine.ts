@@ -89,10 +89,18 @@ function evaluateReportCompleteness(bug: BugRecord, rule: DefectRule): string[] 
   return missing;
 }
 
+function makeSubmissionSuffix(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID().slice(0, 8).toUpperCase();
+  }
+  return Math.random().toString(36).slice(2, 10).toUpperCase();
+}
+
 export function gradeAssessmentSubmission(
   bugs: BugRecord[],
   candidateName: string,
   submissionCount = 1,
+  sessionId?: string,
 ): SubmissionResult {
   const usedRuleIds = new Set<string>();
   const items: GradedBugItem[] = [];
@@ -182,9 +190,12 @@ export function gradeAssessmentSubmission(
     (r) => r.ruleId,
   );
   const maxPoints = DEFECT_RULES.length; // 20.0
+  const uniqueTag = sessionId
+    ? `${sessionId.replace(/^SES-/, '').slice(0, 8)}-${makeSubmissionSuffix()}`
+    : makeSubmissionSuffix();
 
   return {
-    id: `SUB-${String(submissionCount).padStart(3, '0')}`,
+    id: `SUB-${uniqueTag}-${String(submissionCount).padStart(2, '0')}`,
     submittedAt: new Date().toISOString(),
     candidateName: candidateName || 'QA Candidate',
     totalPoints: Math.round(totalPoints * 10) / 10,
