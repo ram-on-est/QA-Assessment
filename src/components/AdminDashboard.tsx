@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Bug,
   Check,
   Copy,
   Database,
@@ -11,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { SUPABASE_ENV_SNIPPET, SUPABASE_SCHEMA_SQL } from '../data/supabaseSql';
+import { DEFECT_RULES } from '../engine/defectMatrix';
 import { downloadTextFile } from '../engine/reportGenerator';
 import {
   deleteSessionFromSupabase,
@@ -24,6 +26,7 @@ import {
 import type {
   BugDifficulty,
   BugRecord,
+  BugSeverity,
   GradedBugItem,
   SubmissionResult,
   TesterActivityLog,
@@ -43,8 +46,34 @@ interface AdminDashboardProps {
   onBackToApp: () => void;
 }
 
-type AdminTab = 'sessions' | 'logs' | 'supabase';
+type AdminTab = 'sessions' | 'logs' | 'supabase' | 'bugs';
 type StatusFilter = 'all' | 'in_progress' | 'submitted' | 'auto_submitted';
+
+function difficultyBadgeClass(difficulty: BugDifficulty): string {
+  switch (difficulty) {
+    case 'Easy':
+      return 'bg-emerald-50 text-emerald-700 border-emerald-200/80';
+    case 'Medium':
+      return 'bg-sky-50 text-sky-700 border-sky-200/80';
+    case 'Hard':
+      return 'bg-amber-50 text-amber-800 border-amber-200/80';
+    case 'Super Hard':
+      return 'bg-rose-50 text-rose-700 border-rose-200/80';
+  }
+}
+
+function severityBadgeClass(severity: BugSeverity): string {
+  switch (severity) {
+    case 'Critical':
+      return 'bg-red-50 text-red-700';
+    case 'High':
+      return 'bg-orange-50 text-orange-700';
+    case 'Medium':
+      return 'bg-amber-50 text-amber-800';
+    case 'Low':
+      return 'bg-slate-100 text-slate-600';
+  }
+}
 
 function formatDateTime(iso?: string): string {
   if (!iso) return '—';
@@ -276,6 +305,9 @@ export function AdminDashboard({
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [logQuery, setLogQuery] = useState('');
+  const [bugQuery, setBugQuery] = useState('');
+  const [bugDifficultyFilter, setBugDifficultyFilter] = useState<BugDifficulty | 'all'>('all');
+  const [bugSeverityFilter, setBugSeverityFilter] = useState<BugSeverity | 'all'>('all');
   const [selectedSession, setSelectedSession] = useState<TesterSessionRecord | null>(null);
 
   const [remoteSessions, setRemoteSessions] = useState<TesterSessionRecord[] | null>(null);
@@ -437,6 +469,66 @@ export function AdminDashboard({
       })
       .sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
   }, [activityLogs, logQuery]);
+
+  const indexedDefectRules = useMemo(
+    () => DEFECT_RULES.map((rule, index) => ({ ...rule, number: index + 1 })),
+    [],
+  );
+
+  const filteredDefectRules = useMemo(() => {
+    const q = bugQuery.trim().toLowerCase();
+    return indexedDefectRules
+      .filter((r) =>
+        bugDifficultyFilter === 'all' ? true : r.difficulty === bugDifficultyFilter,
+      )
+      .filter((r) => (bugSeverityFilter === 'all' ? true : r.severity === bugSeverityFilter))
+      .filter((r) => {
+        if (!q) return true;
+        return (
+          r.bugTitle.toLowerCase().includes(q) ||
+          r.ruleId.toLowerCase().includes(q) ||
+          r.category.toLowerCase().includes(q) ||
+          r.route.toLowerCase().includes(q) ||
+          r.selector.toLowerCase().includes(q) ||
+          r.expected.toLowerCase().includes(q) ||
+          r.actual.toLowerCase().includes(q) ||
+          r.matchKeywords.some((k) => k.toLowerCase().includes(q))
+        );
+      });
+  }, [indexedDefectRules, bugQuery, bugDifficultyFilter, bugSeverityFilter]);
+
+  const handleExportBugsCsv = () => {
+    const header = [
+      '#',
+      'Rule ID',
+      'Difficulty',
+      'Severity',
+      'Category',
+      'Route',
+      'Bug Title',
+      'Selector',
+      'Expected',
+      'Actual',
+      'Steps to Reproduce',
+      'Evidence',
+    ];
+    const rows = filteredDefectRules.map((r) => [
+      r.number,
+      r.ruleId,
+      r.difficulty,
+      r.severity,
+      r.category,
+      r.route,
+      r.bugTitle,
+      r.selector,
+      r.expected,
+      r.actual,
+      r.stepsToReproduce.join(' | '),
+      r.evidence,
+    ]);
+    const csv = [header, ...rows].map((row) => row.map(escapeCsvCell).join(',')).join('\n');
+    downloadTextFile('buglab-20-bug-answer-key.csv', csv, 'text/csv;charset=utf-8');
+  };
 
   const kpis = useMemo(() => {
     const submitted = sessions.filter((s) => s.submission !== null);
@@ -604,6 +696,7 @@ export function AdminDashboard({
               { id: 'sessions', label: 'Tester Logs & Scores' },
               { id: 'logs', label: 'Activity Stream' },
               { id: 'supabase', label: 'Supabase SQL' },
+              { id: 'bugs', label: '20 Bug Key' },
             ] as const
           ).map((tab) => {
             const active = activeTab === tab.id;
@@ -1131,6 +1224,207 @@ export function AdminDashboard({
               <pre className="p-5 bg-slate-950 text-slate-100 text-[12px] font-mono overflow-x-auto max-h-[520px] leading-relaxed">
                 {SUPABASE_SCHEMA_SQL}
               </pre>
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'bugs' && (
+          <div className="space-y-6">
+            <div className="flex flex-col md:flex-row md:items-end justify-between gap-4">
+              <div>
+                <div className="flex items-center gap-2">
+                  <Bug className="w-5 h-5 text-[#0F766E]" />
+                  <h1 className="text-[26px] font-bold tracking-tight text-slate-950">
+                    20 planted bugs (answer key)
+                  </h1>
+                </div>
+                <p className="text-[13.5px] text-slate-500 mt-1">
+                  Reference list of all {DEFECT_RULES.length} subtle defects graded in this
+                  assessment · 1.0 pt exact, 0.5 pt missing details, 0.0 pt unmatched.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleExportBugsCsv}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-[13px] font-medium text-slate-800 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer self-start md:self-auto"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Export CSV
+              </button>
+            </div>
+
+            {/* Difficulty Tier Filter Strip */}
+            <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              {(['Easy', 'Medium', 'Hard', 'Super Hard'] as const).map((tier) => {
+                const count = DEFECT_RULES.filter((r) => r.difficulty === tier).length;
+                const active = bugDifficultyFilter === tier;
+                return (
+                  <button
+                    key={tier}
+                    type="button"
+                    onClick={() => setBugDifficultyFilter(active ? 'all' : tier)}
+                    className={`text-left rounded-xl px-5 py-4 border transition-colors cursor-pointer ${
+                      active
+                        ? 'bg-slate-950 text-white border-slate-950'
+                        : 'bg-white text-slate-950 border-slate-200 hover:border-slate-300 hover:bg-slate-50'
+                    }`}
+                  >
+                    <p
+                      className={`text-[12px] font-medium ${active ? 'text-slate-300' : 'text-slate-500'}`}
+                    >
+                      {tier}
+                    </p>
+                    <p className="text-[24px] font-bold mt-1 font-mono tabular-nums">
+                      {count}
+                      <span
+                        className={`text-[13px] font-medium ml-1.5 ${active ? 'text-slate-300' : 'text-slate-400'}`}
+                      >
+                        bugs
+                      </span>
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+
+            {/* Search & Filters */}
+            <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+              <div className="p-4 border-b border-slate-200 flex flex-wrap items-center gap-3">
+                <div className="relative flex-1 min-w-[220px]">
+                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="search"
+                    value={bugQuery}
+                    onChange={(e) => setBugQuery(e.target.value)}
+                    placeholder="Search title, rule ID, route, selector, or keyword..."
+                    className="w-full h-9 pl-9 pr-3 text-[13px] bg-slate-50 border border-slate-200 rounded-lg focus:outline-none focus:bg-white focus:border-[#0F766E]"
+                  />
+                </div>
+                <select
+                  value={bugDifficultyFilter}
+                  onChange={(e) =>
+                    setBugDifficultyFilter(e.target.value as BugDifficulty | 'all')
+                  }
+                  className="h-9 px-2.5 text-[13px] text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+                >
+                  <option value="all">All difficulties</option>
+                  <option value="Easy">Easy</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Hard">Hard</option>
+                  <option value="Super Hard">Super Hard</option>
+                </select>
+                <select
+                  value={bugSeverityFilter}
+                  onChange={(e) => setBugSeverityFilter(e.target.value as BugSeverity | 'all')}
+                  className="h-9 px-2.5 text-[13px] text-slate-700 bg-white border border-slate-200 rounded-lg cursor-pointer"
+                >
+                  <option value="all">All severities</option>
+                  <option value="Critical">Critical</option>
+                  <option value="High">High</option>
+                  <option value="Medium">Medium</option>
+                  <option value="Low">Low</option>
+                </select>
+              </div>
+
+              {filteredDefectRules.length === 0 ? (
+                <div className="p-12 text-center">
+                  <p className="text-[15px] font-semibold text-slate-900">
+                    No planted bugs match your filter
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBugQuery('');
+                      setBugDifficultyFilter('all');
+                      setBugSeverityFilter('all');
+                    }}
+                    className="mt-3 px-3.5 py-1.5 text-[12.5px] font-medium text-slate-700 bg-white border border-slate-200 rounded-lg hover:bg-slate-50 cursor-pointer"
+                  >
+                    Reset filters
+                  </button>
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-200">
+                  {filteredDefectRules.map((rule) => (
+                    <article key={rule.ruleId} className="p-5 sm:px-6 space-y-3 hover:bg-slate-50/50">
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-mono text-[12px] font-semibold text-slate-400 tabular-nums">
+                              #{String(rule.number).padStart(2, '0')}
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold border ${difficultyBadgeClass(rule.difficulty)}`}
+                            >
+                              {rule.difficulty}
+                            </span>
+                            <span
+                              className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold ${severityBadgeClass(rule.severity)}`}
+                            >
+                              {rule.severity}
+                            </span>
+                            <span className="text-[11.5px] font-medium text-slate-500">
+                              {rule.category}
+                            </span>
+                          </div>
+                          <h2 className="text-[15px] font-semibold text-slate-950">
+                            {rule.bugTitle}
+                          </h2>
+                        </div>
+                        <div className="text-left sm:text-right shrink-0">
+                          <p className="font-mono text-[11.5px] font-medium text-slate-700">
+                            {rule.ruleId}
+                          </p>
+                          <p className="font-mono text-[11.5px] text-slate-400 mt-0.5">
+                            /{rule.route}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-[12.5px]">
+                        <div className="rounded-lg bg-slate-50 border border-slate-200/70 px-3.5 py-2.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                            Expected
+                          </p>
+                          <p className="text-slate-700 leading-relaxed">{rule.expected}</p>
+                        </div>
+                        <div className="rounded-lg bg-red-50/40 border border-red-100 px-3.5 py-2.5">
+                          <p className="text-[11px] font-semibold uppercase tracking-wide text-red-700 mb-1">
+                            Actual Error
+                          </p>
+                          <p className="text-slate-800 leading-relaxed">{rule.actual}</p>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 text-[12.5px] text-slate-600">
+                        <div>
+                          <p className="font-semibold text-slate-800 mb-1">Steps to Reproduce</p>
+                          <ol className="list-decimal list-inside space-y-0.5 leading-relaxed">
+                            {rule.stepsToReproduce.map((step, i) => (
+                              <li key={`${rule.ruleId}-step-${i}`}>{step}</li>
+                            ))}
+                          </ol>
+                        </div>
+                        <div className="space-y-2">
+                          <p>
+                            <strong className="text-slate-800">Selector:</strong>{' '}
+                            <code className="font-mono text-[11.5px] bg-slate-100 text-slate-800 px-1.5 py-0.5 rounded">
+                              {rule.selector}
+                            </code>
+                          </p>
+                          <p className="leading-relaxed">
+                            <strong className="text-slate-800">Evidence:</strong> {rule.evidence}
+                          </p>
+                          <p className="text-[12px] text-slate-500 leading-relaxed">
+                            <strong className="text-slate-700">Grading keywords:</strong>{' '}
+                            {rule.matchKeywords.join(', ')}
+                          </p>
+                        </div>
+                      </div>
+                    </article>
+                  ))}
+                </div>
+              )}
             </div>
           </div>
         )}
