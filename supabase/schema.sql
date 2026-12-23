@@ -101,11 +101,35 @@ create policy "sessions_insert_public" on public.qa_sessions for insert with che
 create policy "sessions_admin_read" on public.qa_sessions for select using (public.is_qa_admin());
 create policy "sessions_admin_update" on public.qa_sessions for update using (public.is_qa_admin());
 create policy "sessions_admin_delete" on public.qa_sessions for delete using (public.is_qa_admin());
-create policy "bugs_insert_public" on public.qa_bugs for insert with check (exists (select 1 from public.qa_sessions s where s.id = session_id));
+drop policy if exists "bugs_insert_public" on public.qa_bugs;
+create policy "bugs_insert_public" on public.qa_bugs for insert with check (length(session_id) > 0);
 create policy "bugs_admin_read" on public.qa_bugs for select using (public.is_qa_admin());
 create policy "bugs_admin_update" on public.qa_bugs for update using (public.is_qa_admin());
 create policy "bugs_admin_delete" on public.qa_bugs for delete using (public.is_qa_admin());
-create policy "submissions_insert_public" on public.qa_submissions for insert with check (exists (select 1 from public.qa_sessions s where s.id = session_id));
+drop policy if exists "submissions_insert_public" on public.qa_submissions;
+create policy "submissions_insert_public" on public.qa_submissions for insert with check (length(session_id) > 0);
 create policy "submissions_admin_read" on public.qa_submissions for select using (public.is_qa_admin());
 create policy "logs_insert_public" on public.qa_activity_logs for insert with check (true);
 create policy "logs_admin_read" on public.qa_activity_logs for select using (public.is_qa_admin());
+
+-- Enable Realtime WebSocket broadcasts for the Admin Dashboard
+do $$
+begin
+  alter publication supabase_realtime add table public.qa_sessions;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.qa_bugs;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.qa_submissions;
+exception when duplicate_object then null;
+end $$;
+do $$
+begin
+  alter publication supabase_realtime add table public.qa_activity_logs;
+exception when duplicate_object then null;
+end $$;

@@ -211,12 +211,23 @@ export default function App() {
                 : rec,
             ),
           );
-          void syncSubmissionToSupabase(
-            activeSid,
-            session.email,
-            autoResult,
-            'Auto-submitted when 55:00 timer reached 00:00',
-          );
+          void (async () => {
+            await syncSessionToSupabase({
+              id: activeSid,
+              fullName: session.fullName,
+              email: session.email,
+              track: session.track,
+              batchCode: session.batchCode || 'QA',
+              startedAt: session.startedAt,
+              status: 'auto_submitted',
+            });
+            await syncSubmissionToSupabase(
+              activeSid,
+              session.email,
+              autoResult,
+              'Auto-submitted when 55:00 timer reached 00:00',
+            );
+          })();
           const autoLog: TesterActivityLog = {
             id: `LOG-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
             sessionId: activeSid,
@@ -513,7 +524,19 @@ export default function App() {
           ),
         );
         if (updatedBug) {
-          void syncBugToSupabase(activeSid, updatedBug);
+          const bugToSync = updatedBug;
+          void (async () => {
+            await syncSessionToSupabase({
+              id: activeSid,
+              fullName: session.fullName,
+              email: session.email,
+              track: session.track,
+              batchCode: session.batchCode || 'QA',
+              startedAt: session.startedAt,
+              status: 'in_progress',
+            });
+            await syncBugToSupabase(activeSid, bugToSync);
+          })();
         }
       }
       appendActivity('Updated bug', payload.route, `${existingId}: ${payload.title}`);
@@ -533,7 +556,18 @@ export default function App() {
             rec.id === activeSid ? { ...rec, bugs: [newBug, ...rec.bugs] } : rec,
           ),
         );
-        void syncBugToSupabase(activeSid, newBug);
+        void (async () => {
+          await syncSessionToSupabase({
+            id: activeSid,
+            fullName: session.fullName,
+            email: session.email,
+            track: session.track,
+            batchCode: session.batchCode || 'QA',
+            startedAt: session.startedAt,
+            status: 'in_progress',
+          });
+          await syncBugToSupabase(activeSid, newBug);
+        })();
       }
       appendActivity(
         'Logged bug',
@@ -613,7 +647,18 @@ export default function App() {
             : rec,
         ),
       );
-      void syncSubmissionToSupabase(activeSid, session.email, result);
+      void (async () => {
+        await syncSessionToSupabase({
+          id: activeSid,
+          fullName: session.fullName,
+          email: session.email,
+          track: session.track,
+          batchCode: session.batchCode || 'QA',
+          startedAt: session.startedAt,
+          status: 'submitted',
+        });
+        await syncSubmissionToSupabase(activeSid, session.email, result);
+      })();
       appendActivity(
         'Submitted assessment',
         'submit-drawer',

@@ -28,7 +28,9 @@ function getHeaders(accessToken?: string): Record<string, string> {
   const headers: Record<string, string> = {
     apikey: SUPABASE_ANON_KEY,
     'Content-Type': 'application/json',
-    Prefer: 'resolution=merge-duplicates,return=minimal',
+    // Plain INSERT only: resolution=merge-duplicates requires SELECT/UPDATE RLS
+    // policies which anonymous candidates intentionally do not have.
+    Prefer: 'return=minimal',
   };
   if (accessToken) {
     headers.Authorization = `Bearer ${accessToken}`;
@@ -36,6 +38,36 @@ function getHeaders(accessToken?: string): Record<string, string> {
     headers.Authorization = `Bearer ${SUPABASE_ANON_KEY}`;
   }
   return headers;
+}
+
+const LOCAL_CHANNEL_NAME = 'buglab_realtime_v1';
+
+export function notifyLocalRealtime(): void {
+  try {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const ch = new BroadcastChannel(LOCAL_CHANNEL_NAME);
+    ch.postMessage({ type: 'update', ts: Date.now() });
+    ch.close();
+  } catch {
+    // Ignore in unsupported environments
+  }
+}
+
+export function subscribeLocalRealtime(onUpdate: () => void): () => void {
+  try {
+    if (typeof BroadcastChannel === 'undefined') return () => {};
+    const ch = new BroadcastChannel(LOCAL_CHANNEL_NAME);
+    ch.onmessage = () => onUpdate();
+    return () => {
+      try {
+        ch.close();
+      } catch {
+        // ignore
+      }
+    };
+  } catch {
+    return () => {};
+  }
 }
 
 export async function signInAdminWithSupabase(
@@ -102,7 +134,7 @@ export async function syncSessionToSupabase(session: {
 }): Promise<void> {
   if (!isSupabaseConfigured()) return;
   try {
-    await fetch(`${SUPABASE_URL}/rest/v1/qa_sessions`, {
+    const res = await fetch(`${SUPABASE_URL}/rest/v1/qa_sessions`, {
       method: 'POST',
       headers: getHeaders(),
       body: JSON.stringify({
@@ -115,6 +147,7 @@ export async function syncSessionToSupabase(session: {
         status: session.status || 'in_progress',
       }),
     });
+    if (res.ok) notifyLocalRealtime();
   } catch {
     // Non-blocking sync failure keeps local assessment running smoothly
   }
@@ -311,4 +344,138 @@ export async function deleteSessionFromSupabase(
   } catch {
     return { error: 'Unable to reach Supabase REST endpoint.' };
   }
+}
+
+export type RealtimeStatus = 'connecting' | 'live' | 'reconnecting';
+
+export function subscribeToSupabaseRealtime(
+  accessToken: string,
+  onChange: () => void,
+  onStatus?: (status: RealtimeStatus) => void,
+): () => void {
+  if (!isSupabaseConfigured() || !accessToken || !/^https?:\/\//i.test(SUPABASE_URL)) {
+    return () => {};
+  }
+
+  let closed = false;
+  let socket: WebSocket | null = null;
+  let heartbeatTimer: number | null = null;
+  let reconnectTimer: number | null = null;
+  let attempt = 0;
+  let refCounter = 1;
+
+  const wsBase = SUPABASE_URL.replace(/^http/i, 'ws');
+  const wsUrl = `${wsBase}/realtime/v1/websocket?apikey=${encodeURIComponent(
+    SUPABASE_ANON_KEY,
+  )}&vsn=1.0.0`;
+
+  const clearTimers = () => {
+    if (heartbeatTimer !== null) {
+      window.clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  };
+
+  const connect = () => {
+    if (closed) return;
+    onStatus?.(attempt === 0 ? 'connecting' : 'reconnecting');
+
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch {
+      scheduleReconnect();
+      return;
+    }
+
+    socket.onopen = () => {
+      if (closed || !socket) return;
+      attempt = 0;
+      const joinRef = String(refCounter++);
+      socket.send(
+        JSON.stringify({
+          topic: 'realtime:public',
+          event: 'phx_join',
+          payload: {
+            config: {
+              broadcast: { self: false },
+              presence: { key: '' },
+              postgres_changes: [
+                { event: '*', schema: 'public', table: 'qa_sessions' },
+                { event: '*', schema: 'public', table: 'qa_bugs' },
+                { event: '*', schema: 'public', table: 'qa_submissions' },
+                { event: '*', schema: 'public', table: 'qa_activity_logs' },
+              ],
+            },
+            access_token: accessToken,
+          },
+          ref: joinRef,
+        }),
+      );
+
+      heartbeatTimer = window.setInterval(() => {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(
+          JSON.stringify({
+            topic: 'phoenix',
+            event: 'heartbeat',
+            payload: {},
+            ref: String(refCounter++),
+          }),
+        );
+      }, 25000);
+    };
+
+    socket.onmessage = (event) => {
+      if (closed) return;
+      try {
+        const msg = JSON.parse(String(event.data)) as {
+          topic?: string;
+          event?: string;
+          payload?: { status?: string };
+        };
+        if (
+          msg.topic === 'realtime:public' &&
+          msg.event === 'phx_reply' &&
+          msg.payload?.status === 'ok'
+        ) {
+          onStatus?.('live');
+        } else if (msg.event === 'postgres_changes') {
+          onChange();
+        }
+      } catch {
+        // Ignore malformed frames
+      }
+    };
+
+    socket.onclose = () => {
+      clearTimers();
+      if (!closed) scheduleReconnect();
+    };
+
+    socket.onerror = () => {
+      // onclose will handle reconnect cleanly
+    };
+  };
+
+  const scheduleReconnect = () => {
+    if (closed) return;
+    onStatus?.('reconnecting');
+    const delay = Math.min(10000, 1500 * Math.pow(1.6, attempt++));
+    reconnectTimer = window.setTimeout(connect, delay);
+  };
+
+  connect();
+
+  return () => {
+    closed = true;
+    clearTimers();
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      socket.close();
+    }
+    socket = null;
+  };
 }

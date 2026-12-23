@@ -16,6 +16,9 @@ import {
   deleteSessionFromSupabase,
   fetchAdminDataFromSupabase,
   isSupabaseConfigured,
+  subscribeLocalRealtime,
+  subscribeToSupabaseRealtime,
+  type RealtimeStatus,
 } from '../lib/supabase';
 import type {
   BugDifficulty,
@@ -308,14 +311,14 @@ export function AdminDashboard({
 
   const usingSupabase = adminAuth.mode === 'supabase' && Boolean(adminAuth.accessToken);
 
-  const loadRemote = useCallback(async () => {
+  const loadRemote = useCallback(async (silent = false) => {
     if (!usingSupabase || !adminAuth.accessToken) return;
-    setLoadingRemote(true);
+    if (!silent) setLoadingRemote(true);
     setRemoteError(null);
     const res = await fetchAdminDataFromSupabase(adminAuth.accessToken);
-    setLoadingRemote(false);
+    if (!silent) setLoadingRemote(false);
     if ('error' in res) {
-      setRemoteError(res.error);
+      if (!silent) setRemoteError(res.error);
       return;
     }
     const mapped = mapSupabaseRows(res.data);
@@ -323,9 +326,45 @@ export function AdminDashboard({
     setRemoteLogs(mapped.logs);
   }, [usingSupabase, adminAuth.accessToken]);
 
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeStatus>('connecting');
+
   useEffect(() => {
-    void loadRemote();
+    void loadRemote(false);
   }, [loadRemote]);
+
+  // Live Supabase Realtime WebSocket + cross-tab BroadcastChannel sync
+  useEffect(() => {
+    let debounceTimer: number | null = null;
+    const scheduleReload = () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      debounceTimer = window.setTimeout(() => {
+        void loadRemote(true);
+      }, 250);
+    };
+
+    const unsubLocal = subscribeLocalRealtime(scheduleReload);
+    let unsubWs = () => {};
+    let fallbackTimer: number | null = null;
+
+    if (usingSupabase && adminAuth.accessToken) {
+      unsubWs = subscribeToSupabaseRealtime(
+        adminAuth.accessToken,
+        scheduleReload,
+        (status) => setRealtimeStatus(status),
+      );
+      // Lightweight fallback sync in case Realtime publication isn't enabled yet
+      fallbackTimer = window.setInterval(() => {
+        void loadRemote(true);
+      }, 8000);
+    }
+
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      if (fallbackTimer !== null) window.clearInterval(fallbackTimer);
+      unsubLocal();
+      unsubWs();
+    };
+  }, [usingSupabase, adminAuth.accessToken, loadRemote]);
 
   const sessions = usingSupabase && remoteSessions ? remoteSessions : localSessions;
   const activityLogs = usingSupabase && remoteLogs ? remoteLogs : localLogs;
@@ -511,7 +550,11 @@ export function AdminDashboard({
           </span>
           <span className="hidden sm:inline text-[12.5px] font-medium text-slate-500 whitespace-nowrap">
             {usingSupabase
-              ? 'Supabase Connected'
+              ? realtimeStatus === 'live'
+                ? 'Supabase Connected · Live'
+                : realtimeStatus === 'reconnecting'
+                  ? 'Supabase Connected · Reconnecting'
+                  : 'Supabase Connected · Syncing'
               : isSupabaseConfigured()
                 ? 'Local Storage Mode'
                 : 'Local Storage Mode (Supabase Ready)'}
