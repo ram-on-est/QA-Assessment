@@ -126,16 +126,12 @@ export function AssessPortal({
                   QA Internship Technical Assessment (55 Mins)
                 </p>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setMode('assessor');
-                  setError(null);
-                }}
-                className="px-3.5 py-1.5 text-[12.5px] font-medium text-slate-700 bg-white border border-slate-200 rounded-full hover:bg-slate-50 hover:border-slate-300 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              <span
+                aria-disabled="true"
+                className="px-3.5 py-1.5 text-[12.5px] font-medium text-slate-400 bg-slate-50 border border-slate-200 rounded-full whitespace-nowrap shrink-0 cursor-default select-none pointer-events-none"
               >
                 Assessor Login
-              </button>
+              </span>
             </div>
 
             <form onSubmit={handleCandidateSubmit} className="space-y-4">
