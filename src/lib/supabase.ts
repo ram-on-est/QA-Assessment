@@ -1,12 +1,24 @@
 import type { BugRecord, SubmissionResult, TesterActivityLog } from '../types';
 
-const SUPABASE_URL =
-  ((import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '').replace(
-    /\/+$/,
-    '',
-  );
-const SUPABASE_ANON_KEY =
-  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
+function normalizeSupabaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/^["']|["']$/g, '');
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.origin;
+  } catch {
+    return trimmed.replace(/\/+$/, '');
+  }
+}
+
+const SUPABASE_URL = normalizeSupabaseUrl(
+  (import.meta.env.VITE_SUPABASE_URL as string | undefined) || '',
+);
+const SUPABASE_ANON_KEY = (
+  (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined) || ''
+)
+  .trim()
+  .replace(/^["']|["']$/g, '');
 
 export function isSupabaseConfigured(): boolean {
   return Boolean(SUPABASE_URL && SUPABASE_ANON_KEY);
